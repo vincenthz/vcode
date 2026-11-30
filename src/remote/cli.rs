@@ -593,6 +593,21 @@ fn info(dirs: &Dirs, cx: &Ctx, pool: Option<&Pool>) -> Result<String> {
                     "  this vcode: {how} (port {}; endpoints: {endpoints})",
                     s.port
                 );
+                // a relay answers anyone's UDP probes: one running there
+                // that drops the handshake has another key, or doesn't
+                // serve the collective
+                let probed = s.endpoints.iter().any(|e| e.ends_with("(reflexive)"));
+                if listed.is_err() && !s.relay && probed {
+                    say!(
+                        out,
+                        "  a relay runs there (it answers this vcode's UDP probes) but drops the handshake: \
+                         its key isn't {}, or it doesn't serve this collective. On its machine, as the user \
+                         and with the --dir it runs with: `collective-relay pubkey` should print the same, \
+                         and `collective-relay list` should have {}",
+                        m.relay.key,
+                        m.collective
+                    );
+                }
             }
             Err(e) => say!(out, "  this vcode: {e}"),
         }
