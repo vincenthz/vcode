@@ -4,6 +4,7 @@
 //! operations on it. And `vcode serve join`, the server's side of joining.
 
 use std::io::{BufRead, Write};
+use std::time::{Duration, Instant};
 
 use collective::cert::Role;
 use collective::keys::AdminId;
@@ -38,8 +39,12 @@ model runs on the server; the tools still run here.
                                now on (when it moved, or has a new key)
   leave [client|server]        out of the collective: this vcode (the
                                client), or its server; their keys are kept
-  servers                      the vcode servers: online, load, and the
-                               models they have (loaded when asked for)
+  servers                      the vcode servers: online, load, how they are
+                               reached, and the models they have
+  info                         what is wrong, if something is: the relay
+                               (does it answer, serve the collective, is
+                               this vcode connected to it), this machine's
+                               members as the relay sees them, the servers
   key                          this machine's admin key (made the first
                                time), for an admin to add (`admin add KEY`)
   invite client|server [NAME]  (admin) an invite for a vcode, or a vcode
@@ -228,6 +233,7 @@ pub fn run(dirs: &Dirs, args: &[&str], cx: &Ctx, pool: Option<&Pool>) -> Result<
             };
             return leave(dirs, side, cx);
         }
+        ["info"] => return info(dirs, cx, pool),
         ["servers"] => {
             let started;
             let pool = match pool {
@@ -499,10 +505,185 @@ fn status(dirs: &Dirs, cx: &Ctx) -> Result<String> {
     Ok(out)
 }
 
+/// `d` in milliseconds, as shown
+fn ms(d: Duration) -> String {
+    format!("{} ms", d.as_millis())
+}
+
+/// `info`: the relay checked, this machine's members as it sees them, and
+/// the servers
+fn info(dirs: &Dirs, cx: &Ctx, pool: Option<&Pool>) -> Result<String> {
+    let client = dirs.membership(Side::Client)?;
+    let server = dirs.membership(Side::Server)?;
+    let Some((side, m)) = (client.clone().map(|m| (Side::Client, m)))
+        .or_else(|| server.clone().map(|m| (Side::Server, m)))
+    else {
+        return status(dirs, cx);
+    };
+    let mut out = String::new();
+    let cmd = cx.cmd;
+    say!(out, "collective {}", m.collective);
+    say!(out, "relay      {}", m.relay);
+
+    // this vcode's node: its own session with the relay
+    let started;
+    let fresh = pool.is_none();
+    let pool = match (pool, &client) {
+        (Some(p), _) => Some(p),
+        (None, Some(_)) => match Pool::start(dirs) {
+            Ok(p) => {
+                started = p;
+                Some(&*started)
+            }
+            Err(e) => {
+                say!(out, "  this vcode can't start in the collective: {e}");
+                None
+            }
+        },
+        (None, None) => None,
+    };
+    // the relay, asked directly for its directory
+    let t = Instant::now();
+    let listed = admin::services(&dirs.identity(side)?, &m);
+    match &listed {
+        Ok(l) => say!(
+            out,
+            "  answers, in {}: it serves the collective; {} server(s) in its directory, {} online",
+            ms(t.elapsed()),
+            l.len(),
+            l.iter().filter(|(_, m)| m.online).count()
+        ),
+        Err(e) => {
+            say!(out, "  doesn't answer, after {}: {e}", ms(t.elapsed()));
+            say!(
+                out,
+                "  on the relay's machine: `collective-relay run` running, its port open to UDP and TCP, \
+                 and this collective in `collective-relay list`; a relay moved or with a new key: `{cmd} relay KEY@HOST:PORT`"
+            );
+        }
+    }
+
+    if let Some(p) = pool {
+        // a node just started takes a moment to reach the relay (it had
+        // the relay's check for it)
+        let until = Instant::now() + Duration::from_secs(if fresh { 2 } else { 0 });
+        let st = loop {
+            let st = p.status();
+            match &st {
+                Ok(s) if !s.relay && Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(200))
+                }
+                _ => break st,
+            }
+        };
+        match st {
+            Ok(s) => {
+                let how = if s.relay {
+                    "connected to it"
+                } else {
+                    "NOT connected to it"
+                };
+                let endpoints = if s.endpoints.is_empty() {
+                    "none".to_string()
+                } else {
+                    s.endpoints.join(", ")
+                };
+                say!(
+                    out,
+                    "  this vcode: {how} (port {}; endpoints: {endpoints})",
+                    s.port
+                );
+            }
+            Err(e) => say!(out, "  this vcode: {e}"),
+        }
+    }
+
+    // this machine's members, as the relay sees them
+    say!(out, "");
+    for (side, m) in [(Side::Client, &client), (Side::Server, &server)] {
+        let Some(m) = m else { continue };
+        let cert = m.cert().map_err(err)?;
+        let seen = match (side, &listed) {
+            (Side::Server, Ok(l)) => match l.iter().find(|(c, _)| c.key == cert.key) {
+                Some((_, x)) if x.online => " · online".to_string(),
+                Some(_) => " · offline: is `vcode serve` running on this machine?".to_string(),
+                None => " · not in the relay's directory".to_string(),
+            },
+            _ => String::new(),
+        };
+        let what = match side {
+            Side::Client => "vcode",
+            Side::Server => "vcode serve",
+        };
+        say!(
+            out,
+            "{:<10} {} ({what}) {}{seen}",
+            shown(cert.role),
+            cert.name,
+            cert.key
+        );
+    }
+    let relay = listed.is_ok();
+    if dirs.is_admin() {
+        say!(out, "admin      {}", dirs.admin_key()?.public);
+        // (not asked without the relay: it would wait as long again)
+        let pending = relay.then(|| dirs.admin().and_then(|a| a.pending().map_err(err)));
+        match pending.unwrap_or(Ok(Vec::new())) {
+            Ok(p) if p.is_empty() => {}
+            Ok(p) => say!(
+                out,
+                "  {} join request(s) waiting: {} (`{cmd} approve NAME`)",
+                p.len(),
+                p.iter()
+                    .map(|p| p.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Err(e) => say!(out, "  the join requests: {e}"),
+        }
+    }
+
+    // the servers
+    if let Some(p) = pool.filter(|_| relay) {
+        say!(out, "");
+        // what this vcode saw on its own, before this look
+        if !fresh && let Some((at, why)) = p.looked() {
+            let ago = at.elapsed().as_secs();
+            match why {
+                Some(e) => say!(out, "the servers' last look, {ago}s ago, failed: {e}"),
+                None => say!(out, "the servers were last looked at {ago}s ago"),
+            }
+        }
+        match p.refresh() {
+            Ok(()) => out.push_str(&servers(p, cx)),
+            Err(e) => {
+                say!(out, "the servers can't be looked at: {e}");
+            }
+        }
+    } else if pool.is_some() {
+        say!(out, "\nthe servers can't be looked at without the relay");
+    } else if client.is_none() {
+        say!(
+            out,
+            "\nthis vcode is not in the collective: only its server is (`{cmd} join INVITE`)"
+        );
+    }
+    out.truncate(out.trim_end().len());
+    Ok(out)
+}
+
 /// The servers, as `pool` last saw them
 pub fn servers(pool: &Pool, cx: &Ctx) -> String {
     let mut out = String::new();
     let all = pool.servers();
+    // how each is reached, when there is a session with it
+    let peers = pool.status().map(|s| s.peers).unwrap_or_default();
+    let path = |key| {
+        let p = peers.iter().find(|p| p.key == key)?;
+        let path = p.path.as_ref()?;
+        let rtt = p.rtt.map(|d| format!(", {}", ms(d))).unwrap_or_default();
+        Some(format!(" · {path}{rtt}"))
+    };
     if all.is_empty() {
         say!(
             out,
@@ -528,9 +709,10 @@ pub fn servers(pool: &Pool, cx: &Ctx) -> String {
                 } else {
                     format!(" · {}", i.place)
                 };
+                let path = path(s.key).unwrap_or_default();
                 say!(
                     out,
-                    "{:<16} {} of {} conversations{rate}{place}",
+                    "{:<16} {} of {} conversations{rate}{place}{path}",
                     s.name,
                     l.busy,
                     l.slots
@@ -555,7 +737,12 @@ pub fn servers(pool: &Pool, cx: &Ctx) -> String {
                     );
                 }
             }
-            (None, Some(e)) => say!(out, "{:<16} online, not answering: {e}", s.name),
+            (None, Some(e)) => say!(
+                out,
+                "{:<16} online, not answering{}: {e}",
+                s.name,
+                path(s.key).unwrap_or_default()
+            ),
             (None, None) => say!(out, "{:<16} online", s.name),
         }
     }

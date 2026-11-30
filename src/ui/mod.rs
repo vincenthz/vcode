@@ -82,7 +82,7 @@ const COMMANDS: [(&str, &str); 17] = [
     ),
     (
         "/collective",
-        "this machine in a collective, and its vcode servers: /collective found RELAY, join INVITE, server join [INVITE], relay [ADDR], leave, servers, key; for an admin: invite client|server [NAME], pending, approve NAME, deny NAME, revoke NAME (/collective help)",
+        "this machine in a collective, and its vcode servers: /collective found RELAY, join INVITE, server join [INVITE], relay [ADDR], leave, servers, info (the relay checked, and why the servers aren't used), key; for an admin: invite client|server [NAME], pending, approve NAME, deny NAME, revoke NAME (/collective help)",
     ),
     ("/quit", "exit"),
     ("/exit", "exit"),

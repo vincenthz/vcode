@@ -100,6 +100,8 @@ pub struct Pool {
     pending: Mutex<Vec<Pending>>,
     /// when the servers were last looked at
     refreshed: Mutex<Option<Instant>>,
+    /// how that went: when, and why it failed if it did
+    looked: Mutex<Option<(Instant, Option<String>)>>,
 }
 
 impl Pool {
@@ -117,6 +119,7 @@ impl Pool {
             servers: Mutex::default(),
             pending: Mutex::default(),
             refreshed: Mutex::default(),
+            looked: Mutex::default(),
         });
         let weak: Weak<Pool> = Arc::downgrade(&pool);
         std::thread::Builder::new()
@@ -146,9 +149,30 @@ impl Pool {
             .clone()
     }
 
+    /// When the servers were last looked at, and why that failed if it did
+    pub fn looked(&self) -> Option<(Instant, Option<String>)> {
+        self.looked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// What this vcode's node says of itself: whether it is connected to the
+    /// relay, its endpoints, its sessions with the servers
+    pub fn status(&self) -> Result<collective_node::Status> {
+        self.node.status().map_err(err)
+    }
+
     /// The servers looked at again: the directory, then each online one
     /// asked how it is
     pub fn refresh(&self) -> Result<()> {
+        let r = self.look();
+        *self.looked.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), r.as_ref().err().cloned()));
+        r
+    }
+
+    fn look(&self) -> Result<()> {
         *self.refreshed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         if self.dirs.is_admin()
             && let Ok(p) = self.dirs.admin().and_then(|a| a.pending().map_err(err))

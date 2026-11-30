@@ -212,8 +212,15 @@ once the agent is idle. The commands (`/collective help`):
   key) for this machine's members
 - `leave [client|server]`: out of the collective; the keys are kept, and
   the founder's admin key lets it found the same collective again
-- `servers`, `key` (this machine's admin key, made the first time, for
-  an admin to add)
+- `servers`: the servers, their load, how they are reached (directly,
+  or through the relay) and their models
+- `info`, when something doesn't work: the relay asked directly (does it
+  answer, with which error, does it serve the collective), whether this
+  vcode is connected to it and its endpoints, this machine's members as
+  the relay sees them (its server online or not), what the last look at
+  the servers in the background ran into, and the servers
+- `key`: this machine's admin key, made the first time, for an admin to
+  add
 - an admin's: `invite client|server [NAME]`, `pending`, `approve`,
   `deny`, `invites`, `revoke NAME|KEY`, `admin add|remove KEY`
 

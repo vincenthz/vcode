@@ -98,7 +98,10 @@ impl Collective for Setup {
                     out.push_str("\n\n");
                     out.push_str(&cli::servers(p, &cx));
                 }
-            } else if !matches!(args, ["servers" | "help" | "status" | "relay" | "key", ..]) {
+            } else if !matches!(
+                args,
+                ["servers" | "info" | "help" | "status" | "relay" | "key", ..]
+            ) {
                 // what changed shows soon
                 let _ = p.refresh();
             }
