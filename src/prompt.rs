@@ -154,7 +154,10 @@ pub fn pilot(env: &Env, parallel: bool) -> String {
 /// sandbox, when the tools run in one (what is read of the project is read
 /// here, from the copy it was made of)
 fn environment(env: &Env, s: &mut String) {
-    let cwd = env.sandbox.as_ref().map_or(env.cwd.as_path(), |b| b.local.as_path());
+    let cwd = env
+        .sandbox
+        .as_ref()
+        .map_or(env.cwd.as_path(), |b| b.local.as_path());
     s.push_str("\n\n# Environment\n");
     s.push_str(&format!("- Working directory: {}\n", env.cwd.display()));
     match &env.sandbox {

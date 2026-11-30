@@ -947,7 +947,9 @@ pub fn plan_request(call: &ToolCall) -> Result<(String, String), String> {
 /// directory: listed in `procs`, where it can be killed
 pub fn shell(cwd: &Path, command: &str, procs: &Procs, sandbox: Option<Arc<Sandbox>>) -> Output {
     let env = Env {
-        cwd: sandbox.as_ref().map_or_else(|| cwd.to_path_buf(), |s| s.root.clone()),
+        cwd: sandbox
+            .as_ref()
+            .map_or_else(|| cwd.to_path_buf(), |s| s.root.clone()),
         stop: Arc::new(AtomicBool::new(false)),
         procs: procs.clone(),
         owner: "you".into(),
@@ -1362,15 +1364,35 @@ mod tests {
         // SAFETY: this test runs alone (--ignored, by name)
         unsafe { std::env::set_var("XDG_DATA_HOME", base.join("data")) };
         std::fs::write(local.join(".gitignore"), "target/\n").unwrap();
-        std::fs::write(local.join("src/a.rs"), "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
+        std::fs::write(
+            local.join("src/a.rs"),
+            "fn main() {\n    println!(\"hi\");\n}\n",
+        )
+        .unwrap();
         std::fs::write(local.join("notes.txt"), "one\ntwo\n").unwrap();
         std::fs::write(local.join("target/debug/big"), "ignored").unwrap();
         let git = |args: &[&str]| {
-            assert!(Command::new("git").args(args).current_dir(&local).output().unwrap().status.success())
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&local)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            )
         };
         git(&["init", "-q"]);
         git(&["add", "."]);
-        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "init",
+        ]);
 
         let spec = Spec::parse(first).unwrap();
         let say = &mut |s: &str| eprintln!("  {s}");
@@ -1384,10 +1406,18 @@ mod tests {
         };
         let out = run(&env, call("read_file", &[("path", "src/a.rs")]));
         assert!(out.text.contains("println!(\"hi\")"), "{}", out.text);
-        assert!(run(&env, call("read_file", &[("path", "src")])).text.contains("is a directory"));
+        assert!(
+            run(&env, call("read_file", &[("path", "src")]))
+                .text
+                .contains("is a directory")
+        );
         assert!(!run(&env, call("read_file", &[("path", "nope")])).ok);
         let out = run(&env, call("list_dir", &[]));
-        assert_eq!(out.text, ".git/\n.gitignore\nnotes.txt\nsrc/", "{}", out.text);
+        assert_eq!(
+            out.text, ".git/\n.gitignore\nnotes.txt\nsrc/",
+            "{}",
+            out.text
+        );
         let out = run(&env, call("glob", &[("pattern", "**/*.rs")]));
         assert_eq!(out.text.trim(), "src/a.rs");
         let out = run(&env, call("grep", &[("pattern", r"print\w+")]));
@@ -1397,39 +1427,116 @@ mod tests {
             &env,
             call(
                 "edit_file",
-                &[("path", "src/a.rs"), ("old_string", "\"hi\""), ("new_string", "\"bye\"")],
+                &[
+                    ("path", "src/a.rs"),
+                    ("old_string", "\"hi\""),
+                    ("new_string", "\"bye\""),
+                ],
             ),
         );
         assert!(out.ok, "{}", out.text);
-        assert!(run(&env, call("write_file", &[("path", "new/b.txt"), ("content", "b\n")])).ok);
-        assert!(std::fs::read_to_string(local.join("src/a.rs")).unwrap().contains("hi"));
+        assert!(
+            run(
+                &env,
+                call("write_file", &[("path", "new/b.txt"), ("content", "b\n")])
+            )
+            .ok
+        );
+        assert!(
+            std::fs::read_to_string(local.join("src/a.rs"))
+                .unwrap()
+                .contains("hi")
+        );
         // commands there
-        let out = run(&env, call("bash", &[("command", "pwd; uname -s; cat new/b.txt; git status --short; exit 3")]));
+        let out = run(
+            &env,
+            call(
+                "bash",
+                &[(
+                    "command",
+                    "pwd; uname -s; cat new/b.txt; git status --short; exit 3",
+                )],
+            ),
+        );
         assert!(!out.ok);
-        assert!(out.text.contains(&sb.root.display().to_string()), "{}", out.text);
-        assert!(out.text.contains("Linux") && out.text.contains("b\n"), "{}", out.text);
-        assert!(out.text.contains("M src/a.rs") && out.text.contains("[exit code 3]"), "{}", out.text);
-        assert!(!out.text.contains('\u{1e}'), "marks left in: {:?}", out.text);
+        assert!(
+            out.text.contains(&sb.root.display().to_string()),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text.contains("Linux") && out.text.contains("b\n"),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text.contains("M src/a.rs") && out.text.contains("[exit code 3]"),
+            "{}",
+            out.text
+        );
+        assert!(
+            !out.text.contains('\u{1e}'),
+            "marks left in: {:?}",
+            out.text
+        );
         let t = Instant::now();
-        let out = run(&env, call("bash", &[("command", "sleep 30"), ("timeout", "1")]));
-        assert!(t.elapsed() < Duration::from_secs(5) && out.text.contains("timed out"), "{}", out.text);
+        let out = run(
+            &env,
+            call("bash", &[("command", "sleep 30"), ("timeout", "1")]),
+        );
+        assert!(
+            t.elapsed() < Duration::from_secs(5) && out.text.contains("timed out"),
+            "{}",
+            out.text
+        );
         // left in the background, then killed from the list: there too
         let t = Instant::now();
-        let out = run(&env, call("bash", &[("command", "sleep 31 & echo started")]));
+        let out = run(
+            &env,
+            call("bash", &[("command", "sleep 31 & echo started")]),
+        );
         assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
-        assert!(out.ok && out.text.contains("started") && out.text.contains("background"), "{}", out.text);
+        assert!(
+            out.ok && out.text.contains("started") && out.text.contains("background"),
+            "{}",
+            out.text
+        );
         let list = env.procs.list();
         assert_eq!(list.len(), 1);
         assert!(env.procs.kill(list[0].id));
         assert!(eventually(|| env.procs.is_empty()));
-        let ps = run(&env, call("bash", &[("command", "{ ps -eo args 2>/dev/null || ps -o args; } | grep -c '^sleep 3[01]' || true")]));
+        let ps = run(
+            &env,
+            call(
+                "bash",
+                &[(
+                    "command",
+                    "{ ps -eo args 2>/dev/null || ps -o args; } | grep -c '^sleep 3[01]' || true",
+                )],
+            ),
+        );
         assert_eq!(ps.text.trim(), "0", "{}", ps.text);
 
         // changed on both sides: a conflict, left alone
-        assert!(run(&env, call("bash", &[("command", "echo there >> notes.txt; mkdir -p target && echo x > target/out")])).ok);
+        assert!(
+            run(
+                &env,
+                call(
+                    "bash",
+                    &[(
+                        "command",
+                        "echo there >> notes.txt; mkdir -p target && echo x > target/out"
+                    )]
+                )
+            )
+            .ok
+        );
         std::fs::write(local.join("notes.txt"), "one\ntwo\nhere\n").unwrap();
         let changes = sb.changes().unwrap();
-        let got: Vec<_> = changes.iter().map(|c| (c.path.as_str(), c.kind, c.conflict)).collect();
+        let got: Vec<_> = changes
+            .iter()
+            .map(|c| (c.path.as_str(), c.kind, c.conflict))
+            .collect();
         assert_eq!(
             got,
             [
@@ -1442,10 +1549,23 @@ mod tests {
         let a = diff.iter().find(|d| d.change.path == "src/a.rs").unwrap();
         assert_eq!(count_changes(a.lines.as_ref().unwrap()), (1, 1));
         let report = sb.pull().unwrap();
-        assert_eq!((report.files, report.conflicts.clone()), (2, vec!["notes.txt".to_string()]));
-        assert!(std::fs::read_to_string(local.join("src/a.rs")).unwrap().contains("bye"));
-        assert_eq!(std::fs::read_to_string(local.join("new/b.txt")).unwrap(), "b\n");
-        assert_eq!(std::fs::read_to_string(local.join("notes.txt")).unwrap(), "one\ntwo\nhere\n");
+        assert_eq!(
+            (report.files, report.conflicts.clone()),
+            (2, vec!["notes.txt".to_string()])
+        );
+        assert!(
+            std::fs::read_to_string(local.join("src/a.rs"))
+                .unwrap()
+                .contains("bye")
+        );
+        assert_eq!(
+            std::fs::read_to_string(local.join("new/b.txt")).unwrap(),
+            "b\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(local.join("notes.txt")).unwrap(),
+            "one\ntwo\nhere\n"
+        );
         assert!(!local.join("target/out").exists());
         assert_eq!(sb.changes().unwrap().len(), 1);
         sb.stop();
@@ -1454,19 +1574,39 @@ mod tests {
         std::fs::write(local.join("c.txt"), "c\n").unwrap();
         std::fs::remove_file(local.join("new/b.txt")).unwrap();
         let mut said = Vec::new();
-        let sb = Arc::new(Sandbox::start(&Spec::parse(again).unwrap(), &local, &mut |s| {
-            eprintln!("  {s}");
-            said.push(s.to_string())
-        }).unwrap());
-        assert!(said.iter().any(|s| s.contains("copied 1 file") && s.contains("1 deleted")), "{said:?}");
+        let sb = Arc::new(
+            Sandbox::start(&Spec::parse(again).unwrap(), &local, &mut |s| {
+                eprintln!("  {s}");
+                said.push(s.to_string())
+            })
+            .unwrap(),
+        );
+        assert!(
+            said.iter()
+                .any(|s| s.contains("copied 1 file") && s.contains("1 deleted")),
+            "{said:?}"
+        );
         assert!(said.iter().any(|s| s.contains("notes.txt")), "{said:?}");
-        let env = Env { sandbox: Some(sb.clone()), cwd: sb.root.clone(), ..env };
-        let out = run(&env, call("bash", &[("command", "cat c.txt notes.txt; ls new")]));
-        assert!(out.text.contains("c\n") && out.text.contains("there"), "{}", out.text);
+        let env = Env {
+            sandbox: Some(sb.clone()),
+            cwd: sb.root.clone(),
+            ..env
+        };
+        let out = run(
+            &env,
+            call("bash", &[("command", "cat c.txt notes.txt; ls new")]),
+        );
+        assert!(
+            out.text.contains("c\n") && out.text.contains("there"),
+            "{}",
+            out.text
+        );
         assert!(!out.text.contains("b.txt"), "{}", out.text);
         // a host keeps its work directories: this one goes
         let root = sb.root.display().to_string();
-        let out = sb.run(r#"rm -rf -- "$1" "$1.vcode-stamp""#, &[&root], None).unwrap();
+        let out = sb
+            .run(r#"rm -rf -- "$1" "$1.vcode-stamp""#, &[&root], None)
+            .unwrap();
         assert_eq!(out.code, Some(0), "{}", out.stderr);
         sb.stop();
         let _ = std::fs::remove_dir_all(base);

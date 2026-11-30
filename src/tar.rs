@@ -114,7 +114,11 @@ fn header(
     put(&mut h, 108, b"0000000\0");
     put(&mut h, 116, b"0000000\0");
     put(&mut h, 124, format!("{size:011o}\0").as_bytes());
-    put(&mut h, 136, format!("{:011o}\0", mtime.min(0o77777777777)).as_bytes());
+    put(
+        &mut h,
+        136,
+        format!("{:011o}\0", mtime.min(0o77777777777)).as_bytes(),
+    );
     h[156] = kind;
     put(&mut h, 157, truncate(link, 100).as_bytes());
     put(&mut h, 257, b"ustar\0");
@@ -277,7 +281,8 @@ mod tests {
         let long = format!("{}/{}", "d".repeat(120), "f".repeat(60));
         let longer = "x".repeat(300);
         let mut w = Writer::new(Vec::new());
-        w.file("src/a.rs", 0o644, 1_700_000_000, b"fn main() {}\n").unwrap();
+        w.file("src/a.rs", 0o644, 1_700_000_000, b"fn main() {}\n")
+            .unwrap();
         w.file(&long, 0o755, 0, b"long").unwrap();
         w.file(&longer, 0o600, 0, &[7; 1000]).unwrap();
         w.symlink("link", "src/a.rs", 0).unwrap();
@@ -290,7 +295,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(got.len(), 4);
-        assert_eq!(got[0], ("src/a.rs".into(), 0o644, true, b"fn main() {}\n".to_vec()));
+        assert_eq!(
+            got[0],
+            ("src/a.rs".into(), 0o644, true, b"fn main() {}\n".to_vec())
+        );
         assert_eq!(got[1].0, long);
         assert_eq!(got[1].1, 0o755);
         assert_eq!(got[2].0, longer);

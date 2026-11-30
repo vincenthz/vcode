@@ -123,7 +123,12 @@ impl Job {
     /// local one is then ssh's)
     pub fn kill(&self) {
         self.killed.store(true, Ordering::SeqCst);
-        if let Some(k) = self.remote.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if let Some(k) = self
+            .remote
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             k();
         }
         kill_group(self.pid);
@@ -261,7 +266,10 @@ mod tests {
         let a = procs.add("cargo test", "agent", 0);
         let b = procs.add("npm run dev", "you", 0);
         b.set_background();
-        b.out.lock().unwrap().push(b"compiling\n\x1b[32mready on :3000\x1b[0m\n\n");
+        b.out
+            .lock()
+            .unwrap()
+            .push(b"compiling\n\x1b[32mready on :3000\x1b[0m\n\n");
         let list = procs.list();
         assert_eq!(list.len(), 2);
         assert!(!list[0].background && list[1].background);

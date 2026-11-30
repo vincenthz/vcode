@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-    EnableFocusChange, EnableMouseCapture,
-    Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
-    MouseButton, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    EnableFocusChange, EnableMouseCapture, Event as TermEvent, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -31,13 +31,14 @@ use ratatui::{DefaultTerminal, Frame};
 use themes::Theme;
 
 use crate::agent::{Cmd, Decision, Msg};
+use crate::conv::Collective;
 use crate::procs::{Info, Procs};
 use crate::sandbox::Sandbox;
 use crate::tools::{DiffLine, Kind, Tool, clip};
 use input::Input;
 use text::{markdown, width, wrap, wrap_plain};
 
-const COMMANDS: [(&str, &str); 16] = [
+const COMMANDS: [(&str, &str); 17] = [
     ("/help", "keys and commands"),
     ("/clear", "start a new conversation"),
     (
@@ -78,6 +79,10 @@ const COMMANDS: [(&str, &str); 16] = [
     (
         "/sandbox",
         "the files changed in the sandbox; /sandbox diff shows them, /sandbox pull brings them here, /sandbox push copies there what changed here",
+    ),
+    (
+        "/collective",
+        "this machine in a collective, and its vcode servers: /collective found RELAY, join INVITE, server join [INVITE], relay [ADDR], leave, servers, key; for an admin: invite client|server [NAME], pending, approve NAME, deny NAME, revoke NAME (/collective help)",
     ),
     ("/quit", "exit"),
     ("/exit", "exit"),
@@ -218,6 +223,8 @@ pub struct Options {
     pub desktop: bool,
     /// where the tools run, when not here
     pub sandbox: Option<Arc<Sandbox>>,
+    /// `/collective`, unless built without collectives
+    pub collective: Option<Arc<dyn Collective>>,
 }
 
 struct App {
@@ -235,6 +242,10 @@ struct App {
     cwd: PathBuf,
     /// where the tools run, when not here
     sandbox: Option<Arc<Sandbox>>,
+    /// `/collective`, unless built without collectives
+    collective: Option<Arc<dyn Collective>>,
+    /// the join requests the user was told of
+    told_waiting: Vec<String>,
     /// the shell commands running
     procs: Procs,
     /// the list of the shell commands is open, at the one selected (its id,
@@ -360,6 +371,8 @@ impl App {
             stop,
             cwd: opts.cwd,
             sandbox: opts.sandbox,
+            collective: opts.collective,
+            told_waiting: Vec::new(),
             procs: opts.procs,
             ps: None,
             phase: Phase::Loading,
@@ -719,6 +732,7 @@ impl App {
             }
             Msg::Idle => {
                 self.phase = Phase::Idle;
+                self.tell_waiting();
                 // a long turn ended, not interrupted, with nothing more to do
                 let took = self.busy_since.take().map(|t| t.elapsed());
                 let long = took.is_some_and(|t| t >= BELL_AFTER);
@@ -740,6 +754,13 @@ impl App {
                 self.alert(|_| "the model could not be loaded".into());
                 self.touch(0);
                 self.push(Entry::Error(s));
+            }
+            Msg::Collective { text, error } => {
+                self.push(if error {
+                    Entry::Error(text)
+                } else {
+                    Entry::Info(text)
+                });
             }
             Msg::Sandbox { text, error, diffs } => {
                 self.push(if error {
@@ -1150,8 +1171,13 @@ impl App {
                         }
                         None => {
                             let themes = [
-                                "default", "nord", "dracula", "catppuccin", "monokai",
-                                "one-dark", "gruvbox",
+                                "default",
+                                "nord",
+                                "dracula",
+                                "catppuccin",
+                                "monokai",
+                                "one-dark",
+                                "gruvbox",
                             ];
                             self.notify(format!(
                                 "unknown theme '{n}'; available: {}",
@@ -1237,6 +1263,7 @@ impl App {
             }
             "/debug" => self.debug(line[name.len()..].trim()),
             "/sandbox" => self.sandbox_command(line[name.len()..].trim()),
+            "/collective" => self.collective_command(line[name.len()..].trim()),
             _ => self.notify(format!("unknown command {name}, /help lists them")),
         }
     }
@@ -1344,6 +1371,55 @@ impl App {
             };
             let _ = own.send(msg);
         });
+    }
+
+    /// `/collective ARGS`: a collective command, on a thread of its own, its
+    /// result sent back (and what it waits for before that)
+    fn collective_command(&mut self, arg: &str) {
+        let Some(collective) = self.collective.clone() else {
+            self.notify("this vcode was built without collectives (the `collective` feature)");
+            return;
+        };
+        let args: Vec<String> = arg.split_whitespace().map(String::from).collect();
+        if !matches!(
+            args.first().map(String::as_str),
+            None | Some("help" | "key" | "status")
+        ) {
+            self.notify("asking the collective…");
+        }
+        let own = self.own.clone();
+        std::thread::spawn(move || {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let say = |text: String| {
+                let _ = own.send(Msg::Collective { text, error: false });
+            };
+            let msg = match collective.command(&args, &say) {
+                Ok(text) => Msg::Collective { text, error: false },
+                Err(text) => Msg::Collective { text, error: true },
+            };
+            let _ = own.send(msg);
+        });
+    }
+
+    /// A word on the join requests waiting for this machine's admin, the
+    /// first time each is seen
+    fn tell_waiting(&mut self) {
+        let Some(collective) = &self.collective else {
+            return;
+        };
+        let waiting = collective.waiting();
+        let new: Vec<String> = waiting
+            .iter()
+            .filter(|w| !self.told_waiting.contains(w))
+            .cloned()
+            .collect();
+        self.told_waiting = waiting;
+        if !new.is_empty() {
+            self.push(Entry::Info(format!(
+                "join request waiting: {} (/collective pending, /collective approve NAME)",
+                new.join(", ")
+            )));
+        }
     }
 
     /// `/debug`: the trace's state; `/debug <file>` traces to the file,
@@ -1474,10 +1550,7 @@ impl App {
                 .take(visible)
                 .map(|(i, r)| {
                     let p = if i == 0 {
-                        Span::styled(
-                            "› ",
-                            themed!(self, CyanBold),
-                        )
+                        Span::styled("› ", themed!(self, CyanBold))
                     } else {
                         Span::raw("  ")
                     };
@@ -1488,10 +1561,7 @@ impl App {
             if placeholder {
                 f.render_widget(
                     Paragraph::new(Line::from(vec![
-                        Span::styled(
-                            "› ",
-                            themed!(self, CyanBold),
-                        ),
+                        Span::styled("› ", themed!(self, CyanBold)),
                         Span::styled("ask for a change, a fix, an explanation… (/help)", DIM),
                     ])),
                     inner,
@@ -1759,16 +1829,22 @@ impl App {
             } else {
                 format!(" · {}", clip(&p.last, left.saturating_sub(1)))
             };
-            let pad = w.saturating_sub(
-                width(&head) + width(&command) + width(&last) + width(&state),
-            );
+            let pad =
+                w.saturating_sub(width(&head) + width(&command) + width(&last) + width(&state));
             let bold = if selected {
                 Style::new().add_modifier(Modifier::BOLD)
             } else {
                 Style::new()
             };
             lines.push(Line::from(vec![
-                Span::styled(head, if selected { themed!(self, CyanBold) } else { DIM }),
+                Span::styled(
+                    head,
+                    if selected {
+                        themed!(self, CyanBold)
+                    } else {
+                        DIM
+                    },
+                ),
                 Span::styled(command, bold),
                 Span::styled(last, DIM),
                 Span::raw(" ".repeat(pad)),
@@ -2027,10 +2103,7 @@ impl App {
                     1,
                 );
                 f.render_widget(
-                    Paragraph::new(Span::styled(
-                        tag,
-                        themed!(self, BlackOnBg),
-                    )),
+                    Paragraph::new(Span::styled(tag, themed!(self, BlackOnBg))),
                     r,
                 );
             }
@@ -2118,10 +2191,7 @@ impl App {
                     t,
                     style,
                     w,
-                    &[Span::styled(
-                        "› ",
-                        themed!(self, CyanBold),
-                    )],
+                    &[Span::styled("› ", themed!(self, CyanBold))],
                     &indent,
                 ));
             }
@@ -2173,11 +2243,7 @@ impl App {
                         let lines: Vec<&str> = text.lines().collect();
                         let n = lines.len();
                         let shown = if self.verbose { n } else { n.min(10) };
-                        let st = if *ok {
-                            DIM
-                        } else {
-                            themed!(self, Red)
-                        };
+                        let st = if *ok { DIM } else { themed!(self, Red) };
                         for (j, l) in lines.iter().skip(n - shown).enumerate() {
                             let p = if j == 0 { "  ⎿  " } else { "     " };
                             out.extend(wrap_plain(
@@ -2280,25 +2346,16 @@ impl App {
                 out.extend(branch(line, DIM.add_modifier(Modifier::ITALIC)));
             }
             ToolState::Done { ok, summary } if task && !self.verbose => {
-                let style = if *ok {
-                    DIM
-                } else {
-                    themed!(self, Red)
-                };
+                let style = if *ok { DIM } else { themed!(self, Red) };
                 out.extend(branch(format!("{summary} (ctrl+o shows its calls)"), style));
             }
             ToolState::Waiting => {}
-            ToolState::Asking => out.extend(branch(
-                "waiting for approval".into(),
-                themed!(self, Yellow),
-            )),
+            ToolState::Asking => {
+                out.extend(branch("waiting for approval".into(), themed!(self, Yellow)))
+            }
             ToolState::Running => {}
             ToolState::Done { ok, summary } => {
-                let style = if *ok {
-                    DIM
-                } else {
-                    themed!(self, Red)
-                };
+                let style = if *ok { DIM } else { themed!(self, Red) };
                 out.extend(branch(summary.clone(), style));
             }
         }
@@ -2408,10 +2465,7 @@ impl App {
             let (mark, text) = task_line(line);
             let (sym, style) = match mark {
                 Some(Mark::Done) => ("✓ ", themed!(self, Green)),
-                Some(Mark::Doing) => (
-                    "◐ ",
-                    themed!(self, Yellow).add_modifier(Modifier::BOLD),
-                ),
+                Some(Mark::Doing) => ("◐ ", themed!(self, Yellow).add_modifier(Modifier::BOLD)),
                 Some(Mark::Blocked) => ("✗ ", themed!(self, Red)),
                 Some(Mark::Todo) => ("○ ", Style::new()),
                 None => ("  ", DIM),
@@ -2580,13 +2634,18 @@ mod tests {
             theme: Theme::default(),
             procs: Procs::default(),
             sandbox: None,
+            collective: None,
         };
         let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
         app.message(Msg::Idle);
         // without one, said so
         typed(&mut app, "/sandbox diff");
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(app.notice.as_ref().is_some_and(|(n, _)| n.contains("no sandbox")));
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|(n, _)| n.contains("no sandbox"))
+        );
         // a diff's result: the files as edits are shown
         app.message(Msg::Sandbox {
             text: "1 file changed in vemu:dev".into(),
@@ -2618,6 +2677,7 @@ mod tests {
             theme: Theme::default(),
             procs: Procs::default(),
             sandbox: None,
+            collective: None,
         };
         let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
         app.message(Msg::Ready {
@@ -2705,6 +2765,7 @@ mod tests {
             theme: Theme::default(),
             procs: Procs::default(),
             sandbox: None,
+            collective: None,
         };
         let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
         app.message(Msg::Idle);
@@ -2767,7 +2828,9 @@ mod tests {
             theme: Theme::default(),
             procs: Procs::default(),
             sandbox: None,
-        };        let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
+            collective: None,
+        };
+        let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
         app.message(Msg::Idle);
         let mut run = |app: &mut App, line: &str| {
             typed(app, line);
@@ -2819,7 +2882,9 @@ mod tests {
             theme: Theme::default(),
             procs: Procs::default(),
             sandbox: None,
-        };        let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
+            collective: None,
+        };
+        let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
         app.message(Msg::Idle);
         let sub = |task: usize, m: Msg| Msg::Sub {
             task,
@@ -2921,7 +2986,9 @@ mod tests {
             theme: Theme::default(),
             procs: Procs::default(),
             sandbox: None,
-        };        let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
+            collective: None,
+        };
+        let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
         app.message(Msg::Pilot(true));
         app.message(Msg::Idle);
         app.message(Msg::Plan {
@@ -2951,6 +3018,7 @@ mod tests {
             theme: Theme::default(),
             procs: procs.clone(),
             sandbox: None,
+            collective: None,
         };
         let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
         app.message(Msg::Idle);
@@ -2977,7 +3045,10 @@ mod tests {
         assert!(shown.contains("› "));
         let line = shown.lines().find(|l| l.contains("sleep 30")).unwrap();
         assert!(line.contains("› ") && line.contains("explore #3"), "{line}");
-        assert!(line.contains("listening on :3000") && line.contains("background"), "{line}");
+        assert!(
+            line.contains("listening on :3000") && line.contains("background"),
+            "{line}"
+        );
 
         // typing goes to the list, not the input
         app.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
@@ -3007,6 +3078,7 @@ mod tests {
             theme: Theme::default(),
             procs: Procs::default(),
             sandbox: None,
+            collective: None,
         };
         let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
         // not the system's, in a test
@@ -3046,7 +3118,11 @@ mod tests {
         // shown in reverse video
         let mut t = ratatui::Terminal::new(TestBackend::new(60, 20)).unwrap();
         t.draw(|f| app.draw(f)).unwrap();
-        let reversed = |x: u16| t.backend().buffer()[(x, y)].modifier.contains(Modifier::REVERSED);
+        let reversed = |x: u16| {
+            t.backend().buffer()[(x, y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        };
         assert!(reversed(x) && reversed(x + 9) && !reversed(x + 10) && !reversed(x - 1));
 
         // a double click: a path, with its line number
@@ -3063,7 +3139,11 @@ mod tests {
             mouse(&mut app, MouseEventKind::Down(left), (x, y));
             mouse(&mut app, MouseEventKind::Up(left), (x, y));
         }
-        assert!(app.copied.ends_with("see src/ui/mod.rs:42 for it"), "{:?}", app.copied);
+        assert!(
+            app.copied.ends_with("see src/ui/mod.rs:42 for it"),
+            "{:?}",
+            app.copied
+        );
 
         // over several lines, upwards
         let (x0, y0) = at("gamma");
@@ -3072,7 +3152,11 @@ mod tests {
         mouse(&mut app, MouseEventKind::Drag(left), (x0, y0));
         mouse(&mut app, MouseEventKind::Up(left), (x0, y0));
         assert!(app.copied.starts_with("gamma\n"), "{:?}", app.copied);
-        assert!(app.copied.contains("see src/ui/mod.rs:42 for it\n"), "{:?}", app.copied);
+        assert!(
+            app.copied.contains("see src/ui/mod.rs:42 for it\n"),
+            "{:?}",
+            app.copied
+        );
         assert!(app.copied.ends_with("last"), "{:?}", app.copied);
 
         // a click clears the selection, copies nothing
@@ -3108,6 +3192,7 @@ mod tests {
             theme: Theme::default(),
             procs: Procs::default(),
             sandbox: None,
+            collective: None,
         };
         let mut app = App::new(opts, cmd, own, stop.clone());
         app.message(Msg::Idle);

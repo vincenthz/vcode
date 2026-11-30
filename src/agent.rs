@@ -23,7 +23,6 @@
 //! In pilot mode the main agent has no tools but `task` and `update_plan`:
 //! it directs subagents and keeps the view of the project and of the plan.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -31,12 +30,13 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use biv::batch::{self, BatchOptions};
-use biv::chat::{Chat, ChatOptions, Event, Prefix, ReasoningEffort, ToolCall, TurnStats};
+use biv::chat::{ChatOptions, Event, ReasoningEffort, ToolCall, TurnStats};
 use biv::engine::Engine;
 use biv::model::Model;
-use biv::sampler::{Sampler, SamplerConfig};
+use biv::sampler::SamplerConfig;
 use biv::tokenizer::Tokenizer;
 
+use crate::conv::{self, Conversation, Local, Opened, Prefixes, Remote, Servers};
 use crate::roles::Role;
 use crate::tools::{self, DiffLine, Env, Kind, Tool};
 use crate::trace::{self, Stream, Tag};
@@ -46,6 +46,9 @@ use crate::trace::{self, Stream, Tag};
 pub struct Config {
     /// a GGUF path or a Hugging Face cache name
     pub model: String,
+    /// `model` named by the user, not vcode's default: the servers must
+    /// have it too
+    pub model_given: bool,
     pub cpu: bool,
     pub context: usize,
     /// of a subagent, 0 for no subagents
@@ -66,6 +69,10 @@ pub struct Config {
     pub procs: crate::procs::Procs,
     /// where the tools run, when not here
     pub sandbox: Option<Arc<crate::sandbox::Sandbox>>,
+    /// conversations on vcode servers, when in a collective
+    pub remote: Servers,
+    /// the model loaded here: false when every conversation is on a server
+    pub local: bool,
 }
 
 /// From the interface to the agent
@@ -165,6 +172,11 @@ pub enum Msg {
         text: String,
         error: bool,
         diffs: Vec<(String, String, Option<Vec<DiffLine>>)>,
+    },
+    /// a `/collective` command is done (sent by the interface to itself)
+    Collective {
+        text: String,
+        error: bool,
     },
     /// a message of the subagent doing the task of call `task`
     Sub {
@@ -282,6 +294,84 @@ fn main_options(
     }
 }
 
+/// A model loaded, and what is said of it
+pub struct Loaded<'m> {
+    pub engine: Box<dyn Engine + 'm>,
+    /// shared: a server's conversations hold it while the model is loaded
+    pub tok: Arc<Tokenizer>,
+    /// as its GGUF names it
+    pub name: String,
+    /// tokens of its context, at most
+    pub max_context: usize,
+    /// its sampling settings, the temperature asked for, a new seed
+    pub sampling: SamplerConfig,
+}
+
+/// A seed for a sampler, from the clock
+pub fn new_seed() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1)
+}
+
+/// The sampling settings of a model: its GGUF's, the temperature asked for,
+/// a new seed
+pub fn sampling_of(gguf: &biv::gguf::Gguf, temperature: Option<f32>) -> SamplerConfig {
+    let sampling = &gguf.metadata.general.sampling;
+    let defaults = SamplerConfig::default();
+    SamplerConfig {
+        temperature: temperature
+            .or(sampling.temp)
+            .unwrap_or(defaults.temperature),
+        top_k: sampling.top_k.map(|v| v as usize).unwrap_or(defaults.top_k),
+        top_p: sampling.top_p.unwrap_or(defaults.top_p),
+        seed: new_seed(),
+        ..defaults
+    }
+}
+
+/// `f` with the model `spec` loaded, on the CPU or the GPU; the progress
+/// goes to `status`
+pub fn with_model<R>(
+    spec: &str,
+    cpu: bool,
+    temperature: Option<f32>,
+    status: &dyn Fn(String),
+    f: impl FnOnce(Loaded<'_>) -> Result<R, String>,
+) -> Result<R, String> {
+    status(format!("finding {spec}"));
+    let path = biv_cli::hf::resolve(spec)?;
+    let file = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    status(format!("loading {file}"));
+    let gguf = biv_cli::open_gguf(&path).map_err(|e| e.to_string())?;
+    let tok = Tokenizer::from_gguf(&gguf).map_err(|e| e.to_string())?;
+    let model = Model::load(&gguf).map_err(|e| e.to_string())?;
+    let engine = make_engine(&model, cpu)?;
+    let name = gguf
+        .metadata
+        .general
+        .name
+        .clone()
+        .unwrap_or_else(|| "model".into());
+
+    let sampling = sampling_of(&gguf, temperature);
+    f(Loaded {
+        engine,
+        tok: Arc::new(tok),
+        name,
+        max_context: model.cfg.context_length,
+        sampling,
+    })
+}
+
+/// How long to wait for a vcode server to start without a model here
+const SERVER_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn run(
     cfg: Config,
     rx: Receiver<Cmd>,
@@ -291,83 +381,97 @@ fn run(
     let status = |s: String| {
         let _ = tx.send(Msg::Status(s));
     };
-    status(format!("finding {}", cfg.model));
-    let path = biv_cli::hf::resolve(&cfg.model)?;
-    status(format!(
-        "loading {}",
-        path.file_name().unwrap_or_default().to_string_lossy()
-    ));
-    let gguf = biv_cli::open_gguf(&path).map_err(|e| e.to_string())?;
-    let tok = Tokenizer::from_gguf(&gguf).map_err(|e| e.to_string())?;
-    let model = Model::load(&gguf).map_err(|e| e.to_string())?;
-    let engine = make_engine(&model, cfg.cpu)?;
-    let name = gguf
-        .metadata
-        .general
-        .name
-        .clone()
-        .unwrap_or_else(|| "model".into());
-
-    let sampling = &gguf.metadata.general.sampling;
-    let defaults = SamplerConfig::default();
-    let sampling = SamplerConfig {
-        temperature: cfg
-            .temperature
-            .or(sampling.temp)
-            .unwrap_or(defaults.temperature),
-        top_k: sampling.top_k.map(|v| v as usize).unwrap_or(defaults.top_k),
-        top_p: sampling.top_p.unwrap_or(defaults.top_p),
-        seed: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(1),
-        ..defaults
-    };
-
     if cfg.pilot && cfg.sub_context == 0 {
         return Err("pilot mode needs subagents (--sub-ctx > 0)".into());
     }
-    let setup = Setup {
-        tok: &tok,
-        name,
-        max_context: model.cfg.context_length,
-        sampling,
-    };
-    if cfg.sub_context > 0 && cfg.parallel > 1 {
-        // the scheduler on this thread, the agent on another, with the handle
-        batch::serve(engine.as_ref(), &BatchOptions::default(), |h| {
-            session(&cfg, &h, Some(&h), setup, rx, tx, stop)
-        })
-        .map_err(|e| e.to_string())?
-    } else {
-        session(&cfg, engine.as_ref(), None, setup, rx, tx, stop)
+    if !cfg.local {
+        // every conversation on the servers
+        let remote = match cfg.remote.get() {
+            Some(r) => r,
+            None => {
+                status(
+                    "not in a collective: /collective join INVITE, or /collective found RELAY"
+                        .into(),
+                );
+                cfg.remote.wait()
+            }
+        };
+        status("waiting for a vcode server".into());
+        let m = remote.model(&cfg.model, cfg.model_given, SERVER_WAIT)?;
+        let setup = Setup {
+            name: m.name,
+            key: m.key,
+            max_context: m.max_context,
+            sampling: SamplerConfig {
+                temperature: cfg.temperature.unwrap_or(m.sampling.temperature),
+                seed: new_seed(),
+                ..m.sampling
+            },
+            backend: format!("on {}", m.server),
+        };
+        return session(&cfg, None, None, setup, rx, tx, stop);
     }
+    with_model(&cfg.model, cfg.cpu, cfg.temperature, &status, |m| {
+        let setup = |backend| Setup {
+            name: m.name.clone(),
+            key: m.name.clone(),
+            max_context: m.max_context,
+            sampling: m.sampling.clone(),
+            backend,
+        };
+        let tok: &Tokenizer = &m.tok;
+        if cfg.sub_context > 0 && cfg.parallel > 1 {
+            // the scheduler on this thread, the agent on another, with the handle
+            batch::serve(m.engine.as_ref(), &BatchOptions::default(), |h| {
+                let setup = setup(h.description());
+                let local = Local {
+                    engine: &h,
+                    tok,
+                    prefixes: Prefixes::default(),
+                };
+                session(&cfg, Some(local), Some(&h), setup, rx, tx, stop)
+            })
+            .map_err(|e| e.to_string())?
+        } else {
+            let setup = setup(m.engine.description());
+            let local = Local {
+                engine: m.engine.as_ref(),
+                tok,
+                prefixes: Prefixes::default(),
+            };
+            session(&cfg, Some(local), None, setup, rx, tx, stop)
+        }
+    })
 }
 
-/// What the session needs of the loaded model, but the engine
-struct Setup<'m> {
-    tok: &'m Tokenizer,
+/// What the session needs of the model, wherever it runs
+struct Setup {
     /// of the model
     name: String,
+    /// the model, as the servers are asked for it
+    key: String,
     /// tokens of the model's context, at most
     max_context: usize,
     sampling: SamplerConfig,
+    /// where it runs, as shown
+    backend: String,
 }
 
-/// The agent on `engine` until the interface is gone. `shared` is the same
-/// engine when subagents can work on it at the same time.
+/// The agent until the interface is gone, its conversations on the engine
+/// here (`local`) or on the servers (`cfg.remote`). `shared` is the engine
+/// here when subagents can work on it at the same time.
 fn session<'m>(
     cfg: &Config,
-    engine: &'m dyn Engine,
+    local: Option<Local<'m>>,
     shared: Option<&'m (dyn Engine + Sync)>,
-    setup: Setup<'m>,
+    setup: Setup,
     rx: Receiver<Cmd>,
     tx: &Sender<Msg>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let tok = setup.tok;
     let subagents = cfg.sub_context > 0;
-    let parallel = shared.is_some();
+    // subagents may work at the same time, here or on servers
+    let parallel = shared.is_some() || (subagents && cfg.remote.get().is_some());
     let base = ChatOptions {
         system: None,
         thinking: cfg.thinking,
@@ -396,10 +500,9 @@ fn session<'m>(
     let opts = main_options(&base, &env, cfg.pilot, subagents, parallel);
     let context = opts.context;
     let sub_context = sub_base.as_ref().map_or(0, |o| o.context);
-    let mut chat = Chat::new(engine, tok, opts).map_err(|e| e.to_string())?;
     let _ = tx.send(Msg::Ready {
-        model: setup.name,
-        backend: engine.description(),
+        model: setup.name.clone(),
+        backend: setup.backend,
         context,
         sub_context,
     });
@@ -407,46 +510,49 @@ fn session<'m>(
     // the system prompt and the tools, processed once for every conversation
     let _ = tx.send(Msg::Status("reading the system prompt".into()));
     let t = Instant::now();
-    let prefix = chat.save().map_err(|e| e.to_string())?;
+    let servers = cfg.remote.get();
+    let (chat, _) = open(
+        local.as_ref(),
+        servers.as_deref(),
+        &setup.key,
+        opts,
+        setup.sampling.clone(),
+    )?;
     let _ = tx.send(Msg::Context(chat.n_past()));
     let _ = tx.send(Msg::Status(String::new()));
     let _ = tx.send(Msg::Info(format!(
         "system prompt: {} tokens in {:.1}s",
-        prefix.n_past(),
+        chat.n_system(),
         t.elapsed().as_secs_f64()
     )));
-    if parallel {
+    if shared.is_some() {
         let _ = tx.send(Msg::Info(format!(
-            "subagents: up to {} at a time, in batched passes",
+            "subagents: up to {} at a time here, in batched passes",
             cfg.parallel
         )));
     }
     let _ = tx.send(Msg::Pilot(cfg.pilot));
     let _ = tx.send(Msg::Idle);
 
-    let mut prefixes = [None, None];
-    prefixes[cfg.pilot as usize] = Some(prefix);
     let mut agent = Agent {
         chat,
-        prefixes,
         pilot: cfg.pilot,
         base,
         subagents,
         max_context: setup.max_context,
         carry: Vec::new(),
         worker: Worker {
-            engine,
+            local,
+            remote: cfg.remote.clone(),
+            model: setup.key,
             shared,
             parallel: cfg.parallel.max(1),
-            tok,
-            sampler: Sampler::new(setup.sampling.clone()),
             sampling: setup.sampling,
             tx: tx.clone(),
             env,
             stop,
             ids: Arc::new(AtomicUsize::new(0)),
             sub_base,
-            roles: HashMap::new(),
             task: None,
             plan: None,
             pilot: cfg.pilot,
@@ -481,7 +587,8 @@ fn session<'m>(
             }
             Cmd::Thinking(on) => {
                 agent.base.thinking = on;
-                agent.chat.opts.thinking = on;
+                let max_tokens = agent.chat.opts().max_tokens;
+                agent.chat.set_reply(on, max_tokens);
                 if let Some(o) = &mut agent.worker.sub_base {
                     o.thinking = on;
                 }
@@ -501,12 +608,38 @@ fn session<'m>(
     Ok(())
 }
 
+/// A conversation with `opts`: here if there is a model here, on a server
+/// running `model` otherwise
+fn open<'m>(
+    local: Option<&Local<'m>>,
+    remote: Option<&dyn Remote>,
+    model: &str,
+    opts: ChatOptions,
+    sampling: SamplerConfig,
+) -> Result<(Box<dyn Conversation + 'm>, Opened), String> {
+    match (local, remote) {
+        (Some(l), _) => l
+            .open(opts, sampling)
+            .map(|(c, o)| (Box::new(c) as Box<dyn Conversation + 'm>, o))
+            .map_err(|e| e.to_string()),
+        (None, Some(r)) => r
+            .open(model, opts, sampling)
+            .map(|(c, o)| (c as Box<dyn Conversation + 'm>, o)),
+        (None, None) => Err("no model here, and no vcode server".into()),
+    }
+}
+
+/// Where a task's subagent works
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Here,
+    /// on a server, or here if none can take it
+    Server,
+}
+
 /// The main conversation
 struct Agent<'m> {
-    chat: Chat<'m>,
-    /// the conversation with only the system prompt, without and with pilot
-    /// mode, each made when first used
-    prefixes: [Option<Prefix>; 2],
+    chat: Box<dyn Conversation + 'm>,
     pilot: bool,
     /// the options all chats share
     base: ChatOptions,
@@ -520,16 +653,19 @@ struct Agent<'m> {
 
 /// What runs turns and tools, for the main conversation and the subagents
 struct Worker<'m> {
-    engine: &'m dyn Engine,
+    /// where the conversations are made here, None without a model here
+    local: Option<Local<'m>>,
+    /// and on servers
+    remote: Servers,
+    /// the model's name: the servers must run the same
+    model: String,
     /// the same engine, for subagents working at the same time on threads of
     /// their own; None when they work one after the other
     shared: Option<&'m (dyn Engine + Sync)>,
     /// subagents working at the same time at most
     parallel: usize,
-    tok: &'m Tokenizer,
-    /// what the sampler was made with, for the subagents' samplers
+    /// what the conversation's sampler was made with, for the subagents'
     sampling: SamplerConfig,
-    sampler: Sampler,
     tx: Sender<Msg>,
     env: Env,
     stop: Arc<AtomicBool>,
@@ -538,9 +674,6 @@ struct Worker<'m> {
     /// the subagents' options but their system prompt and tools, None
     /// without subagents, and in a subagent
     sub_base: Option<ChatOptions>,
-    /// the system prompt of each role, where its tasks start, each made for
-    /// the first task of its role
-    roles: HashMap<Role, Prefix>,
     /// in a subagent, the call of its task: its messages are tagged with it
     task: Option<usize>,
     /// the pilot's overview and tasks
@@ -559,6 +692,8 @@ struct Worker<'m> {
 /// What a subagent's [`Worker`] is made of, but the engine and the
 /// tokenizer: sent to the thread of its task
 struct Seed {
+    remote: Servers,
+    model: String,
     tx: Sender<Msg>,
     env: Env,
     ids: Arc<AtomicUsize>,
@@ -698,9 +833,9 @@ impl<'m> Worker<'m> {
     /// and the text of its answer
     fn generate(
         &mut self,
-        chat: &mut Chat<'_>,
+        chat: &mut dyn Conversation,
         input: Input,
-    ) -> Result<(TurnStats, String), biv::Error> {
+    ) -> Result<(TurnStats, String), conv::Error> {
         self.send(Msg::Generating);
         self.trace.prompt += 1;
         let tag = self.trace;
@@ -718,7 +853,7 @@ impl<'m> Worker<'m> {
         let t0 = Instant::now();
         let mut t1 = None;
         let mut answer = String::new();
-        let on_event = |ev: Event<'_>| {
+        let mut on_event = |ev: Event<'_>| {
             let m = match ev {
                 Event::PromptDone => {
                     t1 = Some(Instant::now());
@@ -740,12 +875,11 @@ impl<'m> Worker<'m> {
             let _ = tx.send(Self::tagged(task, m));
         };
         let should_stop = || stop.load(Ordering::SeqCst);
-        let result = match &input {
-            Input::User(text) => chat.send(text, &mut self.sampler, on_event, should_stop),
-            Input::Tools(results) => {
-                chat.send_tool_responses(results, &mut self.sampler, on_event, should_stop)
-            }
+        let given = match &input {
+            Input::User(text) => conv::Input::User(text),
+            Input::Tools(results) => conv::Input::Tools(results),
         };
+        let result = chat.turn(given, &mut on_event, &should_stop);
         if self.task.is_none() {
             self.send(Msg::Context(chat.n_past()));
         }
@@ -774,7 +908,11 @@ impl<'m> Worker<'m> {
             );
             trace::event(tag, &what, &summary);
             for c in &stats.tool_calls {
-                trace::event(tag, &format!("call {}", c.name), &trace::arguments(&c.arguments));
+                trace::event(
+                    tag,
+                    &format!("call {}", c.name),
+                    &trace::arguments(&c.arguments),
+                );
             }
         }
         self.send(Msg::TurnDone {
@@ -788,7 +926,12 @@ impl<'m> Worker<'m> {
     /// `max_steps` at most: how it ended, and the number of calls. As the
     /// context fills up the model is told to wrap up, then to stop and
     /// answer; an answer given then says the work may not be done.
-    fn converse(&mut self, chat: &mut Chat<'_>, text: String, max_steps: usize) -> (End, usize) {
+    fn converse(
+        &mut self,
+        chat: &mut dyn Conversation,
+        text: String,
+        max_steps: usize,
+    ) -> (End, usize) {
         let mut input = Input::User(text);
         let mut steps = 0;
         // the least room the model was told of
@@ -805,7 +948,7 @@ impl<'m> Worker<'m> {
             let (stats, answer) = match self.generate(chat, input) {
                 Ok(s) => s,
                 // the results didn't fit after all: the model is told so instead
-                Err(biv::Error::ContextFull { .. }) if results.is_some() && !left_out => {
+                Err(conv::Error::ContextFull) if results.is_some() && !left_out => {
                     let n = results.unwrap_or(1).max(1);
                     trace::event(self.trace, "context full: results left out", "");
                     left_out = true;
@@ -816,7 +959,7 @@ impl<'m> Worker<'m> {
                     continue;
                 }
                 // not even room to say so
-                Err(biv::Error::ContextFull { .. }) if results.is_some() => {
+                Err(conv::Error::ContextFull) if results.is_some() => {
                     return (End::Unfinished(last, Cut::Out), steps);
                 }
                 Err(e) => return (End::Failed(e.to_string()), steps),
@@ -869,12 +1012,14 @@ impl<'m> Worker<'m> {
     /// the room left once they are: a note added when the context runs low;
     /// when it runs out, the results cut to leave room for a final answer,
     /// and the model told to give it
-    fn fit(&self, chat: &Chat<'_>, mut results: Vec<String>) -> (Vec<String>, Room) {
-        let (n_past, context) = (chat.n_past(), chat.opts.context);
-        let reserve = reserve(&chat.opts);
-        let tokens: usize = results
-            .iter()
-            .map(|r| self.tok.encode(r).len() + RESULT_OVERHEAD)
+    fn fit(&self, chat: &mut dyn Conversation, mut results: Vec<String>) -> (Vec<String>, Room) {
+        let (n_past, context) = (chat.n_past(), chat.opts().context);
+        let reserve = reserve(chat.opts());
+        let texts: Vec<&str> = results.iter().map(String::as_str).collect();
+        let tokens: usize = chat
+            .count(&texts)
+            .into_iter()
+            .map(|n| n + RESULT_OVERHEAD)
             .sum();
         let room = room(n_past, tokens, context, reserve);
         let note = match room {
@@ -884,7 +1029,7 @@ impl<'m> Worker<'m> {
                 LOW_NOTE.replace("{pct}", &pct.to_string())
             }
             Room::Out => {
-                let note = self.tok.encode(OUT_NOTE).len() + RESULT_OVERHEAD;
+                let note = chat.count(&[OUT_NOTE])[0] + RESULT_OVERHEAD;
                 let budget = context.saturating_sub(n_past + reserve + note);
                 squeeze(&mut results, tokens, budget);
                 OUT_NOTE.to_string()
@@ -931,7 +1076,10 @@ impl<'m> Worker<'m> {
         if self.sub_base.is_none() || !is_task(&calls[0]) {
             return 0;
         }
-        if self.shared.is_none() {
+        // here, and on the servers that have room
+        let servers = self.remote.get().map_or(0, |r| r.free(&self.model));
+        let room = self.here() + servers;
+        if room <= 1 {
             return 1;
         }
         let reads_only = |c: &ToolCall| {
@@ -939,10 +1087,19 @@ impl<'m> Worker<'m> {
         };
         calls
             .iter()
-            .take(self.parallel)
+            .take(room)
             .take_while(|c| reads_only(c))
             .count()
             .max(1)
+    }
+
+    /// Subagents that can work here at the same time
+    fn here(&self) -> usize {
+        match (&self.local, self.shared) {
+            (None, _) => 0,
+            (Some(_), Some(_)) => self.parallel,
+            (Some(_), None) => 1,
+        }
     }
 
     fn next_id(&self) -> usize {
@@ -982,7 +1139,11 @@ impl<'m> Worker<'m> {
         let plan = match self.env.plan(call) {
             Ok(p) => p,
             Err(e) => {
-                trace::event(self.trace, &format!("result #{id} {}: error", call.name), &e);
+                trace::event(
+                    self.trace,
+                    &format!("result #{id} {}: error", call.name),
+                    &e,
+                );
                 self.send(Msg::ToolStart {
                     id,
                     tool,
@@ -1069,11 +1230,7 @@ impl<'m> Worker<'m> {
                 }
             };
             any = true;
-            // the system prompt of each role is processed before the tasks start
-            match self.role_prefix(task.role, task.id) {
-                Ok(()) => ready.push((i, task)),
-                Err(e) => results[i] = Some(self.finish_task(&task, End::Failed(e), 0).1),
-            }
+            ready.push((i, task));
         }
         let ends = self.run_tasks(&ready);
         let mut implemented = false;
@@ -1121,7 +1278,10 @@ impl<'m> Worker<'m> {
         let agent = trace::next_agent();
         trace::event(
             self.trace,
-            &format!("task #{id} to agent {agent} ({}): {description}", role.name()),
+            &format!(
+                "task #{id} to agent {agent} ({}): {description}",
+                role.name()
+            ),
             &prompt,
         );
         self.send(Msg::ToolStart {
@@ -1149,34 +1309,12 @@ impl<'m> Worker<'m> {
         })
     }
 
-    /// The system prompt of `role` processed and saved, if this is its first
-    /// task; the news goes to the task of call `id`
-    fn role_prefix(&mut self, role: Role, id: usize) -> Result<(), String> {
-        if self.roles.contains_key(&role) {
-            return Ok(());
-        }
-        let t = Instant::now();
-        let mut chat = Chat::new(self.engine, self.tok, self.task_options(role)?)
-            .map_err(|e| e.to_string())?;
-        let prefix = chat.save().map_err(|e| e.to_string())?;
-        let memory = chat.memory().allocated() as f64 / 1e9;
-        let _ = self.tx.send(Self::tagged(
-            Some(id),
-            Msg::Info(format!(
-                "{} subagent ready: system prompt {} tokens in {:.1}s, session {memory:.1} GB",
-                role.name(),
-                prefix.n_past(),
-                t.elapsed().as_secs_f64()
-            )),
-        ));
-        self.roles.insert(role, prefix);
-        Ok(())
-    }
-
     /// What the worker of the subagent doing `task` is made of
     fn seed(&self, task: &Started) -> Seed {
         let (agent, task, role) = (task.agent, task.id, task.role);
         Seed {
+            remote: self.remote.clone(),
+            model: self.model.clone(),
             tx: self.tx.clone(),
             env: Env {
                 cwd: self.env.cwd.clone(),
@@ -1200,43 +1338,66 @@ impl<'m> Worker<'m> {
     /// threads of their own when there are several and the engine is shared,
     /// one after the other otherwise
     fn run_tasks(&self, tasks: &[(usize, Started)]) -> Vec<(End, usize)> {
-        let jobs: Vec<_> = tasks
+        // here as long as there is room, on the servers after that
+        let here = self.here();
+        let mut jobs: Vec<_> = tasks
             .iter()
-            .map(|(_, t)| {
+            .enumerate()
+            .map(|(i, (_, t))| {
                 let opts = self
                     .task_options(t.role)
                     .expect("tasks only with subagents");
-                (self.seed(t), opts, &self.roles[&t.role], t)
+                let place = if i < here { Place::Here } else { Place::Server };
+                (self.seed(t), opts, t, place)
             })
             .collect();
-        let shared = self.shared.filter(|_| jobs.len() > 1);
-        let Some(engine) = shared else {
-            return jobs
-                .into_iter()
-                .map(|(seed, opts, prefix, t)| {
-                    Worker::of_task(self.engine, self.tok, seed).work(opts, prefix, t)
-                })
-                .collect();
-        };
-        let tok = self.tok;
+        if jobs.len() == 1 {
+            let (seed, opts, t, place) = jobs.pop().expect("one job");
+            return vec![Worker::of_task(self.local.clone(), seed).work(place, opts, t)];
+        }
+        let n = jobs.len();
+        let shared = self.shared;
+        let tok = self.local.as_ref().map(|l| l.tok);
+        let prefixes = self.local.as_ref().map(|l| l.prefixes.clone());
         std::thread::scope(|s| {
-            let threads: Vec<_> = jobs
-                .into_iter()
-                .map(|(seed, opts, prefix, t)| {
-                    std::thread::Builder::new()
-                        .name(format!("task {}", t.id))
-                        .spawn_scoped(s, move || {
-                            Worker::of_task(engine, tok, seed).work(opts, prefix, t)
-                        })
-                })
-                .collect();
-            threads
-                .into_iter()
-                .map(|t| match t.map(|t| t.join()) {
+            let mut inline = Vec::new();
+            let mut threads = Vec::new();
+            for (k, (seed, opts, t, place)) in jobs.into_iter().enumerate() {
+                // the engine here can't be shared: on this thread
+                if place == Place::Here && shared.is_none() {
+                    inline.push((k, seed, opts, t));
+                    continue;
+                }
+                let prefixes = prefixes.clone();
+                let thread = std::thread::Builder::new()
+                    .name(format!("task {}", t.id))
+                    .spawn_scoped(s, move || {
+                        let local = match (shared, tok, prefixes) {
+                            (Some(engine), Some(tok), Some(prefixes)) => Some(Local {
+                                engine,
+                                tok,
+                                prefixes,
+                            }),
+                            _ => None,
+                        };
+                        Worker::of_task(local, seed).work(place, opts, t)
+                    });
+                threads.push((k, thread));
+            }
+            let mut ends: Vec<Option<(End, usize)>> = (0..n).map(|_| None).collect();
+            for (k, seed, opts, t) in inline {
+                ends[k] =
+                    Some(Worker::of_task(self.local.clone(), seed).work(Place::Here, opts, t));
+            }
+            for (k, t) in threads {
+                ends[k] = Some(match t.map(|t| t.join()) {
                     Ok(Ok(r)) => r,
                     Ok(Err(_)) => (End::Failed("the subagent crashed".into()), 0),
                     Err(e) => (End::Failed(format!("no thread for the subagent: {e}")), 0),
-                })
+                });
+            }
+            ends.into_iter()
+                .map(|e| e.unwrap_or((End::Failed("not run".into()), 0)))
                 .collect()
         })
     }
@@ -1345,20 +1506,19 @@ impl<'m> Worker<'m> {
     }
 
     /// The worker of a subagent, which gives no tasks
-    fn of_task(engine: &'m dyn Engine, tok: &'m Tokenizer, seed: Seed) -> Worker<'m> {
+    fn of_task(local: Option<Local<'m>>, seed: Seed) -> Worker<'m> {
         Worker {
-            engine,
+            local,
+            remote: seed.remote,
+            model: seed.model,
             shared: None,
             parallel: 1,
-            tok,
-            sampler: Sampler::new(seed.sampling.clone()),
             sampling: seed.sampling,
             tx: seed.tx,
             stop: seed.env.stop.clone(),
             env: seed.env,
             ids: seed.ids,
             sub_base: None,
-            roles: HashMap::new(),
             task: Some(seed.task),
             plan: None,
             pilot: false,
@@ -1369,31 +1529,67 @@ impl<'m> Worker<'m> {
     }
 
     /// The subagent's work on `task`, in a chat started from its role's prefix
-    fn work(mut self, opts: ChatOptions, prefix: &Prefix, task: &Started) -> (End, usize) {
-        let mut chat = match Chat::new(self.engine, self.tok, opts) {
+    fn work(mut self, place: Place, opts: ChatOptions, task: &Started) -> (End, usize) {
+        let (mut chat, opened) = match self.open_task(place, opts) {
             Ok(c) => c,
-            Err(e) => return (End::Failed(e.to_string()), 0),
+            Err(e) => return (End::Failed(e), 0),
         };
-        if let Err(e) = chat.restore(prefix) {
-            return (End::Failed(e.to_string()), 0);
+        // the first task of its role processed its system prompt
+        if let Some(t) = opened.processed {
+            self.info(format!(
+                "{} subagent ready: system prompt {} tokens in {:.1}s, session {:.1} GB",
+                task.role.name(),
+                opened.system,
+                t.as_secs_f64(),
+                opened.memory as f64 / 1e9
+            ));
         }
         trace::event(
             self.trace,
-            &format!("agent {} starts: task #{} ({})", self.trace.agent, task.id, task.role.name()),
+            &format!(
+                "agent {} starts: task #{} ({})",
+                self.trace.agent,
+                task.id,
+                task.role.name()
+            ),
             "",
         );
-        self.converse(&mut chat, task.prompt.clone(), task.role.max_steps())
+        self.converse(chat.as_mut(), task.prompt.clone(), task.role.max_steps())
+    }
+
+    /// The conversation of a task, at `place`: on a server, or here when none
+    /// can take it (and the other way round)
+    fn open_task(
+        &self,
+        place: Place,
+        opts: ChatOptions,
+    ) -> Result<(Box<dyn Conversation + 'm>, Opened), String> {
+        let sampling = self.sampling.clone();
+        let remote = self.remote.get();
+        let remote = remote.as_deref();
+        if place == Place::Server
+            && let Some(r) = remote
+        {
+            match r.open(&self.model, opts.clone(), sampling.clone()) {
+                Ok((c, o)) => {
+                    self.info(format!("working on {}", o.place));
+                    return Ok((c, o));
+                }
+                Err(e) if self.local.is_some() => {
+                    self.info(format!("no server for this task ({e}): working here"))
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let (c, o) = open(self.local.as_ref(), remote, &self.model, opts, sampling)?;
+        if self.local.is_none() {
+            self.info(format!("working on {}", o.place));
+        }
+        Ok((c, o))
     }
 }
 
 impl Agent<'_> {
-    /// The conversation with only the system prompt, in the current mode
-    fn prefix(&self) -> &Prefix {
-        self.prefixes[self.pilot as usize]
-            .as_ref()
-            .expect("the prefix of the current mode is made when switching to it")
-    }
-
     /// A new size of the context of the conversation, or of the subagents'
     /// if `sub`, capped by the model's
     fn resize(&mut self, sub: bool, tokens: usize) {
@@ -1408,7 +1604,7 @@ impl Agent<'_> {
             self.resize_main(n);
         }
         self.worker.send(Msg::Resized {
-            context: self.chat.opts.context,
+            context: self.chat.opts().context,
             sub_context: self.worker.sub_base.as_ref().map_or(0, |o| o.context),
         });
     }
@@ -1416,8 +1612,7 @@ impl Agent<'_> {
     /// The conversation in a new session of `n` tokens, processed again, or
     /// unchanged when it doesn't fit
     fn resize_main(&mut self, n: usize) {
-        let old = self.chat.opts.context;
-        if n == old {
+        if n == self.chat.opts().context {
             self.worker.info(format!("context: already {n} tokens"));
             return;
         }
@@ -1428,40 +1623,17 @@ impl Agent<'_> {
             )));
             return;
         }
-        let prefix = self.prefixes[self.pilot as usize]
-            .as_ref()
-            .expect("the prefix of the current mode is made when switching to it");
-        // only the system prompt: restored, rather than processed again
-        let fresh = tokens <= prefix.n_past();
-        let transcript = self.chat.transcript();
-        if !fresh {
+        if tokens > self.chat.n_system() {
             self.worker.info(format!(
                 "processing the conversation again ({tokens} tokens)"
             ));
         }
-        let renew = |chat: &mut Chat, context: usize| {
-            chat.opts.context = context;
-            chat.reset()?;
-            if fresh {
-                chat.restore(prefix)
-            } else {
-                chat.restore_transcript(&transcript)
-            }
-        };
-        match renew(&mut self.chat, n) {
+        match self.chat.resize(n) {
             Ok(()) => {
                 self.base.context = n;
                 self.worker.info(format!("context: {n} tokens"));
             }
-            Err(e) => {
-                self.worker
-                    .send(Msg::Error(format!("context of {n} tokens: {e}")));
-                if let Err(e) = renew(&mut self.chat, old) {
-                    self.worker.send(Msg::Error(format!(
-                        "restoring the conversation: {e}; /clear to go on"
-                    )));
-                }
-            }
+            Err(e) => self.worker.send(Msg::Error(e.to_string())),
         }
         self.worker.send(Msg::Context(self.chat.n_past()));
     }
@@ -1469,7 +1641,11 @@ impl Agent<'_> {
     /// The subagents' context, for the tasks that start from now on
     fn resize_sub(&mut self, n: usize) {
         // the system prompts of the roles used so far, kept
-        let system = self.worker.roles.values().map(Prefix::n_past).max();
+        let system = Role::ALL
+            .into_iter()
+            .filter_map(|r| self.worker.task_options(r).ok())
+            .filter_map(|o| self.worker.local.as_ref()?.prefixes.n_system(&o))
+            .max();
         let Some(opts) = &mut self.worker.sub_base else {
             self.worker.send(Msg::Error(
                 "no subagents: start vcode with --sub-ctx above 0".into(),
@@ -1491,16 +1667,18 @@ impl Agent<'_> {
     /// The room left in the conversation's context: when low, the model
     /// would be told to wrap up as soon as it calls tools
     fn room(&self) -> Room {
-        room(self.chat.n_past(), 0, self.chat.opts.context, reserve(&self.chat.opts))
+        room(
+            self.chat.n_past(),
+            0,
+            self.chat.opts().context,
+            reserve(self.chat.opts()),
+        )
     }
 
     fn clear(&mut self) {
         trace::event(self.worker.trace, "conversation cleared", "");
         self.worker.plan = None;
-        let prefix = self.prefixes[self.pilot as usize]
-            .as_ref()
-            .expect("the prefix of the current mode is made when switching to it");
-        if let Err(e) = self.chat.restore(prefix) {
+        if let Err(e) = self.chat.clear() {
             self.worker
                 .send(Msg::Error(format!("clearing the conversation: {e}")));
         }
@@ -1518,25 +1696,27 @@ impl Agent<'_> {
         let parallel = self.worker.shared.is_some();
         self.carry.clear();
         if pilot != self.pilot {
-            self.chat.opts =
-                main_options(&self.base, &self.worker.env, pilot, self.subagents, parallel);
-            if self.prefixes[pilot as usize].is_none() {
-                self.worker.info("reading the system prompt".into());
-                match self.chat.reset().and_then(|()| self.chat.save()) {
-                    Ok(p) => self.prefixes[pilot as usize] = Some(p),
-                    Err(e) => {
-                        self.worker.send(Msg::Error(format!("switching mode: {e}")));
-                        self.chat.opts =
-                            main_options(
-                                &self.base,
-                                &self.worker.env,
-                                self.pilot,
-                                self.subagents,
-                                parallel,
-                            );
-                        self.clear();
-                        return;
+            let opts = main_options(
+                &self.base,
+                &self.worker.env,
+                pilot,
+                self.subagents,
+                parallel,
+            );
+            match self.chat.reconfigure(opts) {
+                Ok(o) => {
+                    if let Some(t) = o.processed {
+                        self.worker.info(format!(
+                            "system prompt: {} tokens in {:.1}s",
+                            o.system,
+                            t.as_secs_f64()
+                        ));
                     }
+                }
+                Err(e) => {
+                    self.worker.send(Msg::Error(format!("switching mode: {e}")));
+                    self.clear();
+                    return;
                 }
             }
             self.pilot = pilot;
@@ -1562,7 +1742,7 @@ impl Agent<'_> {
         } else {
             MAX_STEPS
         };
-        let (end, steps) = self.worker.converse(&mut self.chat, text, max);
+        let (end, steps) = self.worker.converse(self.chat.as_mut(), text, max);
         match end {
             End::Answered(_) | End::Stopped(None) => {}
             // the results go with the next message, with the user's say
@@ -1588,15 +1768,14 @@ impl Agent<'_> {
     /// Replace the conversation by a summary of it, given with the next
     /// message, with the pilot's plan
     fn compact(&mut self) {
-        if self.chat.n_past() <= self.prefix().n_past() {
+        if self.chat.n_past() <= self.chat.n_system() {
             self.worker.info("nothing to compact".into());
             return;
         }
         let before = self.chat.n_past();
-        let thinking = self.chat.opts.thinking;
-        let max_tokens = self.chat.opts.max_tokens;
-        self.chat.opts.thinking = false;
-        self.chat.opts.max_tokens = 2048;
+        let thinking = self.chat.opts().thinking;
+        let max_tokens = self.chat.opts().max_tokens;
+        self.chat.set_reply(false, 2048);
         self.worker.info("summarizing the conversation".into());
         self.worker.trace.prompt += 1;
         let tag = self.worker.trace;
@@ -1604,20 +1783,18 @@ impl Agent<'_> {
         let mut summary = String::new();
         let tx = self.worker.tx.clone();
         let stop = self.worker.stop.clone();
-        let result = self.chat.send(
-            COMPACT_PROMPT,
-            &mut self.worker.sampler,
-            |ev| {
+        let result = self.chat.turn(
+            conv::Input::User(COMPACT_PROMPT),
+            &mut |ev| {
                 if let Event::Answer(t) = ev {
                     trace::token(tag, Stream::Answer, t);
                     summary.push_str(t);
                     let _ = tx.send(Msg::Answer(t.to_string()));
                 }
             },
-            || stop.load(Ordering::SeqCst),
+            &|| stop.load(Ordering::SeqCst),
         );
-        self.chat.opts.thinking = thinking;
-        self.chat.opts.max_tokens = max_tokens;
+        self.chat.set_reply(thinking, max_tokens);
         let stopped = self.worker.stopped();
         trace::event(
             tag,

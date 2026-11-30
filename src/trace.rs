@@ -268,8 +268,14 @@ mod tests {
         let path = dir.join("trace.log");
         let _ = std::fs::remove_file(&path);
         start(&path).unwrap();
-        let a = Tag { agent: 0, prompt: 1 };
-        let b = Tag { agent: 1, prompt: 1 };
+        let a = Tag {
+            agent: 0,
+            prompt: 1,
+        };
+        let b = Tag {
+            agent: 1,
+            prompt: 1,
+        };
         event(a, "prompt", "hello");
         for w in ["let ", "me ", "think\n", "more"] {
             token(a, Stream::Thinking, w);

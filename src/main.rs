@@ -1,8 +1,11 @@
 //! vcode: a terminal coding agent, with a Qwen model running locally on biv.
 
 mod agent;
+mod conv;
 mod procs;
 mod prompt;
+#[cfg(feature = "collective")]
+mod remote;
 mod roles;
 mod sandbox;
 mod tar;
@@ -36,6 +39,9 @@ fn default_model() -> String {
 
 const USAGE: &str = "\
 usage: vcode [options] [directory]
+       vcode collective [command]   vcode servers in a collective, as /collective
+                                    does in vcode (--help)
+       vcode serve [options]        a vcode server (--help)
 
   -m, --model <path|name>  GGUF file, or a model of the Hugging Face cache
                            [default: hf.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF:Q8_0
@@ -47,7 +53,7 @@ usage: vcode [options] [directory]
                            subagents (explore, implement, verify, review,
                            formalize, document), keeping the overall view
       --no-think           answer without reasoning first (faster)
-      --effort <level>     reasoning effort: low, medium, xhigh [default: medium]
+      --effort <level>     reasoning effort: low, medium, high, xhigh [default: medium]
   -c, --ctx <n>            context size in tokens, e.g. 262144 or 256k; /context
                            changes it while running [default: 256k]
       --sub-ctx <n>        context size of the subagents the agent gives tasks
@@ -83,13 +89,31 @@ usage: vcode [options] [directory]
                            come here with /sandbox pull
       --pull               with -p and --sandbox: pull the changes made in the
                            sandbox once the task is done
+      --compute <where>    where the model runs, in a collective (/collective):
+                             local   here only
+                             auto    here, and the subagents that don't fit here
+                                     on vcode servers; only on servers when the
+                                     model isn't here or is too large for this
+                                     machine [default]
+                             remote  on vcode servers only: no model loaded here;
+                                     until in a collective, waits for /collective
+                                     to join one
   -h, --help
 
 The directory, the current one by default, is where the agent works. Its
 AGENTS.md (or VCODE.md, CLAUDE.md) goes into the system prompt.";
 
+/// Where the model runs
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Compute {
+    Local,
+    Auto,
+    Remote,
+}
+
 struct Args {
     cfg: Config,
+    compute: Compute,
     prompt: Option<String>,
     yolo: bool,
     mouse: bool,
@@ -104,6 +128,7 @@ fn parse_args() -> Result<Args, String> {
     let mut a = Args {
         cfg: Config {
             model: String::new(),
+            model_given: false,
             cpu: !cfg!(target_os = "macos"),
             context: 256 << 10,
             sub_context: 128 << 10,
@@ -118,7 +143,10 @@ fn parse_args() -> Result<Args, String> {
             parallel: 4,
             procs: procs::Procs::default(),
             sandbox: None,
+            remote: conv::Servers::default(),
+            local: true,
         },
+        compute: Compute::Auto,
         prompt: None,
         yolo: false,
         mouse: true,
@@ -168,6 +196,14 @@ fn parse_args() -> Result<Args, String> {
             "--trace" => a.trace = Some(PathBuf::from(val()?)),
             "-s" | "--sandbox" => a.sandbox = Some(sandbox::Spec::parse(&val()?)?),
             "--pull" => a.pull = true,
+            "--compute" => {
+                a.compute = match val()?.as_str() {
+                    "local" => Compute::Local,
+                    "auto" => Compute::Auto,
+                    "remote" => Compute::Remote,
+                    v => return Err(format!("--compute: local, auto or remote, not '{v}'")),
+                }
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -182,6 +218,7 @@ fn parse_args() -> Result<Args, String> {
             }
         }
     }
+    a.cfg.model_given = !a.cfg.model.is_empty();
     if a.cfg.model.is_empty() {
         a.cfg.model = default_model();
     }
@@ -191,7 +228,123 @@ fn parse_args() -> Result<Args, String> {
     Ok(a)
 }
 
+/// `vcode collective` and `vcode serve`
+fn subcommand() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let Some(sub @ ("collective" | "serve")) = argv.first().map(String::as_str) else {
+        return;
+    };
+    #[cfg(feature = "collective")]
+    let result = match sub {
+        "collective" => remote::cli::collective(&argv[1..]).map(|out| {
+            let out = out.trim_end();
+            if !out.is_empty() {
+                println!("{out}");
+            }
+        }),
+        _ => remote::serve::serve(&argv[1..]),
+    };
+    #[cfg(not(feature = "collective"))]
+    let result: Result<(), String> = Err(format!(
+        "vcode {sub}: this vcode was built without collectives (the `collective` feature)"
+    ));
+    match result {
+        Ok(()) => std::process::exit(0),
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1)
+        }
+    }
+}
+
+/// The servers to use (none yet when not in a collective), whether the model
+/// is loaded here, and `/collective` for the interface
+type Setup = (conv::Servers, bool, Option<Arc<dyn conv::Collective>>);
+
+#[cfg(feature = "collective")]
+fn servers(compute: Compute, model: &str, headless: bool) -> Result<Setup, String> {
+    use remote::member::{Dirs, Side, not_in};
+    use remote::pool::Pool;
+    let dirs = Dirs::new()?;
+    let setup = |pool: Option<Arc<Pool>>, local: bool| -> Setup {
+        let servers = conv::Servers::new(pool.clone().map(|p| p as Arc<dyn conv::Remote>));
+        let attach = compute != Compute::Local;
+        let collective = remote::setup::Setup::new(dirs.clone(), servers.clone(), attach, pool);
+        (servers, local, Some(Arc::new(collective)))
+    };
+    if compute == Compute::Local {
+        return Ok(setup(None, true));
+    }
+    if dirs.membership(Side::Client)?.is_none() {
+        return match compute {
+            // in the interface, /collective can join one
+            Compute::Remote if headless => Err(not_in(Side::Client)),
+            Compute::Remote => Ok(setup(None, false)),
+            _ => Ok(setup(None, true)),
+        };
+    }
+    let pool = match Pool::start(&dirs) {
+        Ok(p) => p,
+        Err(e) if compute == Compute::Auto => {
+            eprintln!("vcode: the collective: {e}; working here only");
+            return Ok(setup(None, true));
+        }
+        Err(e) => return Err(format!("the collective: {e}")),
+    };
+    let local = match compute {
+        Compute::Remote => false,
+        _ => fits_here(model),
+    };
+    if !local && compute == Compute::Auto {
+        eprintln!(
+            "vcode: {model} isn't here, or is too large for this machine: working on vcode servers"
+        );
+    }
+    Ok(setup(Some(pool), local))
+}
+
+#[cfg(not(feature = "collective"))]
+fn servers(compute: Compute, _: &str, _: bool) -> Result<Setup, String> {
+    match compute {
+        Compute::Remote => Err("--compute remote: built without collectives".into()),
+        _ => Ok((conv::Servers::default(), true, None)),
+    }
+}
+
+/// Whether the model is here and leaves a quarter of the memory free
+#[cfg(feature = "collective")]
+fn fits_here(model: &str) -> bool {
+    let Ok(path) = biv_cli::hf::resolve(model) else {
+        return false;
+    };
+    let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+    physical_memory().is_none_or(|mem| size.saturating_mul(4) < mem.saturating_mul(3))
+}
+
+/// Bytes of memory of this machine
+#[cfg(feature = "collective")]
+pub fn physical_memory() -> Option<u64> {
+    if cfg!(target_os = "macos") {
+        let out = std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()?;
+        return String::from_utf8_lossy(&out.stdout).trim().parse().ok();
+    }
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb: u64 = info
+        .lines()
+        .find_map(|l| l.strip_prefix("MemTotal:"))?
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    Some(kb * 1024)
+}
+
 fn main() {
+    subcommand();
     let mut args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -216,6 +369,17 @@ fn main() {
         }
     });
     args.cfg.sandbox = sandbox.clone();
+    let collective = match servers(args.compute, &args.cfg.model, args.prompt.is_some()) {
+        Ok((remote, local, collective)) => {
+            args.cfg.remote = remote;
+            args.cfg.local = local;
+            collective
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    };
     // nothing to approve in a VM of its own
     let yolo = args.yolo || sandbox.as_ref().is_some_and(|s| s.vm);
     let stop = Arc::new(AtomicBool::new(false));
@@ -250,6 +414,7 @@ fn main() {
         theme: ui::themes::Theme::default(),
         procs: procs.clone(),
         sandbox: sandbox.clone(),
+        collective,
     };
     let result = ui::run(opts, cmd_tx, msg_tx, msg_rx, stop);
     // the commands running, and those left in the background

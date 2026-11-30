@@ -165,6 +165,99 @@ side needs only a POSIX shell, `find`, `tar` and `cksum` (busybox will do),
 and uses `git` and `bash` when it has them. A command killed from the list
 (ctrl+p) is killed there, with what it started.
 
+## vcode servers
+
+A machine too small for the model can give its conversations to one that
+has it: a vcode server (`vcode serve`) runs the models, and vcode the tools,
+on its own files (or in its sandbox). Only text goes to the server: the
+messages, the tools' definitions and their results; the model's answers
+and calls come back. Machines find each other in a
+[collective](https://github.com/vincenthz/collective): they reach each other directly (the LAN, a
+hole punched through the NATs) or through its relay, `collective-relay`,
+which runs on a machine every member can reach.
+
+Everything is set up from vcode itself, with `/collective` (or the same
+commands on the command line: `vcode collective …`); only the relay is a
+program of its own:
+
+```sh
+relay$ collective-relay keygen                     # prints KEY
+laptop> /collective found KEY@relay.example.org:7700  # prints ID
+relay$ collective-relay add ID && collective-relay run
+laptop> /collective invite server                  # prints an invite
+gpu>    /collective server join 'cv1:…'            # or: vcode serve join 'cv1:…'
+laptop> /collective approve gpu                    # check it shows the key gpu printed
+gpu$    vcode serve                                # serves the models of its cache
+laptop> /collective invite client
+small>  /collective join 'cv1:…'                   # its conversations go to gpu now
+```
+
+(`>` is in vcode, `$` in a shell.) What a command does shows in the
+conversation; a join waits there for the admin's approval. Joining (or
+founding) puts the vcode running in the collective at once: its
+conversations may go to the servers from then on, without starting it
+again, and `--compute remote` started outside of a collective waits for
+it.
+
+`/collective` shows this machine in the collective (its relay, its
+client, its server, its admin key), the servers, their models and load,
+and the join requests waiting for an admin's; one waiting is also shown
+once the agent is idle. The commands (`/collective help`):
+
+- `found RELAY [NAME]`, `join INVITE [NAME]`: this vcode in a new
+  collective (this machine its admin), or in one there is
+- `server join [INVITE] [NAME]`: this machine's server (`vcode serve`);
+  on an admin's machine, no invite is needed
+- `relay [KEY@HOST:PORT]`: the relay, or a new one (moved, or with a new
+  key) for this machine's members
+- `leave [client|server]`: out of the collective; the keys are kept, and
+  the founder's admin key lets it found the same collective again
+- `servers`, `key` (this machine's admin key, made the first time, for
+  an admin to add)
+- an admin's: `invite client|server [NAME]`, `pending`, `approve`,
+  `deny`, `invites`, `revoke NAME|KEY`, `admin add|remove KEY`
+
+On the command line, what isn't given is asked for. The keys and
+memberships are in `~/.config/vcode/collective` (`VCODE_COLLECTIVE_DIR`),
+one identity for the vcode the user runs and one for its server, as
+collective has clients and services apart.
+
+Where the model runs is `--compute`:
+
+- `auto` (the default): the conversation and its subagents here, and the
+  subagents that don't fit here (more called together than `--parallel`)
+  on the servers; all on the servers when the model isn't here, or would
+  take more than three quarters of the memory
+- `remote`: everything on the servers, no model loaded here; the model
+  `-m` names if a server has it (it must, when `-m` is given), else one a
+  server has loaded, else any it has
+- `local`: never on a server
+
+A server has the models of its Hugging Face cache that biv runs, and
+those `vcode serve -m` names (again for another), which are loaded at the
+start and kept. The others are loaded when a conversation asks for one,
+and unloaded once none has used it for `--idle` (10 minutes by default:
+long enough that a model isn't loaded again and again), or sooner when
+another needs the memory, the one unused the longest first. A server loads
+`--memory` of models at most (three quarters of the machine's by default);
+a model that doesn't fit beside those in use isn't loaded, and the client
+tries another server. `/collective servers` lists each server's
+models, and which are loaded.
+
+The memory counted is the models' files; the conversations' caches come
+on top of it, `--slots` × `--ctx` at most.
+
+A conversation goes to a server that has this vcode's model: by its `-m`
+name, else its GGUF's file name, else its model name (the smallest of
+those, unless one is loaded); to one that has it loaded first. Each
+server takes `--slots` conversations at most (4 by default), of `--ctx` tokens at
+most, on biv's batch scheduler; it saves the system prompt of each kind of
+conversation, as vcode does. The servers' load (conversations open,
+generating, their rates) is asked every 30 s, and a task goes to the one
+with room that would answer fastest. A server lost in the middle of a task
+fails it. vcode built without the `collective` feature (`cargo build
+--no-default-features`) has none of this.
+
 ## Interface
 
 - enter sends; shift+enter, alt+enter, ctrl+j, or `\` then enter, start a new line
@@ -196,7 +289,7 @@ and uses `git` and `bash` when it has them. A command killed from the list
   kitty, WezTerm, Ghostty, foot: this also works over ssh; in tmux, `set -g
   allow-passthrough on`), else through `osascript` or `notify-send`
 
-Commands: `/clear`, `/ps`, `/compact` (replace the conversation with the model's
+Commands: `/clear`, `/ps`, `/collective`, `/compact` (replace the conversation with the model's
 summary of it, which also happens by itself at 80% of the context), `/pilot`,
 `/think`, `/nothink`, `/mode`, `/context`, `/bell`, `/notify`, `/sandbox`, `/help`, `/quit`.
 
@@ -218,6 +311,8 @@ tasks that start from then on. Sizes are tokens, or with `k` or `m`.
 | `src/procs.rs` | the shell commands running, listed and killed from the interface |
 | `src/sandbox.rs` | sandboxes: ssh hosts and vemu VMs, the tools' operations there, copying both ways |
 | `src/tar.rs` | the tar archives the copies go in, and `cksum`'s CRC |
+| `src/conv.rs` | conversations with the model, here (a chat on the engine) or on a server, and the saved system prompts |
+| `src/remote/` | vcode servers: the protocol (`wire`), a server's side (`server`, `serve`, `models`: what it has) and a client's (`client`, `pool`: the servers and where a conversation goes), the collective's files and commands (`member`, `cli`, and `setup`: `/collective` in the interface) |
 | `src/prompt.rs` | the system prompts: agent, pilot, subagents |
 | `src/ui/mod.rs` | the ratatui interface: transcript, approvals, status |
 | `src/ui/text.rs` | word wrapping, a little Markdown |

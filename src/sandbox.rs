@@ -76,9 +76,10 @@ impl Spec {
         match kind {
             "ssh" => {
                 let (dest, port) = match head.rsplit_once(':') {
-                    Some((d, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
-                        (d.to_string(), Some(p.parse().map_err(|_| bad("invalid port"))?))
-                    }
+                    Some((d, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => (
+                        d.to_string(),
+                        Some(p.parse().map_err(|_| bad("invalid port"))?),
+                    ),
                     _ => (head.to_string(), None),
                 };
                 let mut dir = None;
@@ -193,10 +194,7 @@ fn project_id(local: &Path) -> String {
             }
         })
         .collect();
-    format!(
-        "{name}-{:06x}",
-        fnv(&local.to_string_lossy()) & 0xff_ffff
-    )
+    format!("{name}-{:06x}", fnv(&local.to_string_lossy()) & 0xff_ffff)
 }
 
 /// A sandbox started: where the tools run
@@ -327,7 +325,10 @@ printf '%s\n' "$HOME"
 uname -sm"#;
         let out = sb.run(probe, &[&dir], None).map_err(|e| fail(&sb, e))?;
         if out.code != Some(0) {
-            let e = format!("can't make the work directory {dir}: {}", clean(&out.stderr));
+            let e = format!(
+                "can't make the work directory {dir}: {}",
+                clean(&out.stderr)
+            );
             return Err(fail(&sb, e));
         }
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -337,7 +338,10 @@ uname -sm"#;
         sb.platform = lines.next().unwrap_or_default().to_string();
         sb.stamp = format!("{}.vcode-stamp", sb.root.display());
         if !sb.root.is_absolute() {
-            return Err(fail(&sb, format!("unexpected answer from {}: {text}", sb.label)));
+            return Err(fail(
+                &sb,
+                format!("unexpected answer from {}: {text}", sb.label),
+            ));
         }
         let report = sb.push(say).map_err(|e| fail(&sb, e))?;
         say(&report.describe("copied", "to", &sb.label));
@@ -378,9 +382,11 @@ uname -sm"#;
     /// Run `script` there, `input` on its standard input
     pub fn run(&self, script: &str, args: &[&str], input: Option<&[u8]>) -> Result<Out, String> {
         let input = input.map(<[u8]>::to_vec);
-        self.run_with(script, args, input.map(|data| {
-            Box::new(move |w: &mut dyn Write| w.write_all(&data)) as Feed
-        }))
+        self.run_with(
+            script,
+            args,
+            input.map(|data| Box::new(move |w: &mut dyn Write| w.write_all(&data)) as Feed),
+        )
     }
 
     fn run_with(&self, script: &str, args: &[&str], feed: Option<Feed>) -> Result<Out, String> {
@@ -434,10 +440,15 @@ uname -sm"#;
     /// The content of a file there
     pub fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         let script = r#"if [ -d "$1" ]; then exit 3; fi; exec cat -- "$1""#;
-        let out = self.run(script, &[&Self::arg(path)], None).map_err(io::Error::other)?;
+        let out = self
+            .run(script, &[&Self::arg(path)], None)
+            .map_err(io::Error::other)?;
         match out.code {
             Some(0) => Ok(out.stdout),
-            Some(3) => Err(io::Error::new(io::ErrorKind::IsADirectory, "is a directory")),
+            Some(3) => Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                "is a directory",
+            )),
             _ => {
                 let e = clean(&out.stderr);
                 let kind = if e.contains("No such file") {
@@ -452,7 +463,8 @@ uname -sm"#;
 
     /// Write a file there, making its directory
     pub fn write(&self, path: &Path, data: &[u8]) -> Result<(), String> {
-        let script = r#"d=${1%/*}; if [ -n "$d" ]; then mkdir -p -- "$d" || exit 1; fi; cat > "$1""#;
+        let script =
+            r#"d=${1%/*}; if [ -n "$d" ]; then mkdir -p -- "$d" || exit 1; fi; cat > "$1""#;
         let out = self.run(script, &[&Self::arg(path)], Some(data))?;
         match out.code {
             Some(0) => Ok(()),
@@ -462,7 +474,11 @@ uname -sm"#;
 
     /// The entries of a directory there, directories ending with `/`
     pub fn list(&self, path: &Path) -> Result<Vec<String>, String> {
-        let out = self.run(r#"cd -- "$1" || exit 1; exec ls -Ap"#, &[&Self::arg(path)], None)?;
+        let out = self.run(
+            r#"cd -- "$1" || exit 1; exec ls -Ap"#,
+            &[&Self::arg(path)],
+            None,
+        )?;
         if out.code != Some(0) {
             return Err(clean(&out.stderr));
         }
@@ -504,9 +520,9 @@ fi"#;
             .filter(|l| !l.is_empty())
             .filter(|l| {
                 tag != "N"
-                    || under.as_ref().is_none_or(|u| {
-                        !ignore.ignored(&u.join(l).to_string_lossy(), false)
-                    })
+                    || under
+                        .as_ref()
+                        .is_none_or(|u| !ignore.ignored(&u.join(l).to_string_lossy(), false))
             })
             .map(|l| root.join(l))
             .collect())
@@ -568,7 +584,8 @@ fi"#;
 
     /// `paths` there, the most recently modified first
     pub fn newest_first(&self, paths: Vec<PathBuf>) -> Vec<PathBuf> {
-        let script = r#"cd / && tr '\n' '\0' | xargs -0 sh -c '[ $# -gt 0 ] && exec ls -td "$@"' sh"#;
+        let script =
+            r#"cd / && tr '\n' '\0' | xargs -0 sh -c '[ $# -gt 0 ] && exec ls -td "$@"' sh"#;
         let list: String = paths
             .iter()
             .map(|p| format!("{}\n", Self::arg(p).trim_start_matches('/')))
@@ -622,7 +639,11 @@ exit "$s""#
         if self.stopped.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        let machine = self.vm_proc.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let machine = self
+            .vm_proc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if let Some(mut m) = machine {
             let _ = self.run("sync; poweroff", &[], None);
             let t = Instant::now();
@@ -678,7 +699,11 @@ fn clean(stderr: &str) -> String {
 
 /// The ControlMaster's socket: short, as sockets' paths are limited
 fn control_path(project: &str) -> PathBuf {
-    let name = format!("vcode-{}-{:x}.ssh", std::process::id(), fnv(project) & 0xffff);
+    let name = format!(
+        "vcode-{}-{:x}.ssh",
+        std::process::id(),
+        fnv(project) & 0xffff
+    );
     let tmp = std::env::temp_dir().join(&name);
     if tmp.as_os_str().len() < 90 {
         tmp
@@ -691,9 +716,16 @@ fn control_path(project: &str) -> PathBuf {
 fn connect(ssh: &[OsString], log: &Path, interactive: bool) -> Result<(), String> {
     let _ = std::fs::write(log, "");
     let mut c = Command::new("ssh");
-    c.args(["-f", "-N", "-o", "ControlMaster=yes", "-o", "ControlPersist=yes"])
-        .arg("-E")
-        .arg(log);
+    c.args([
+        "-f",
+        "-N",
+        "-o",
+        "ControlMaster=yes",
+        "-o",
+        "ControlPersist=yes",
+    ])
+    .arg("-E")
+    .arg(log);
     if !interactive {
         c.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]);
     }
@@ -756,8 +788,14 @@ impl VmConf {
                 s.push_str(&format!("{k} = {v}\n"));
             }
         };
-        put("image", self.image.as_ref().map(|p| p.display().to_string()));
-        put("kernel", self.kernel.as_ref().map(|p| p.display().to_string()));
+        put(
+            "image",
+            self.image.as_ref().map(|p| p.display().to_string()),
+        );
+        put(
+            "kernel",
+            self.kernel.as_ref().map(|p| p.display().to_string()),
+        );
         put("memory", self.memory.clone());
         put("cpus", self.cpus.map(|n| n.to_string()));
         put("key", self.key.as_ref().map(|p| p.display().to_string()));
@@ -840,7 +878,10 @@ fn boot(
     let cpus = conf.cpus.unwrap_or_else(|| {
         std::thread::available_parallelism().map_or(2, |n| n.get().min(4) as u32)
     });
-    let append = conf.append.clone().unwrap_or_else(|| "root=/dev/vda rw".into());
+    let append = conf
+        .append
+        .clone()
+        .unwrap_or_else(|| "root=/dev/vda rw".into());
     let log_path = dir.join("console.log");
     let alias = format!("vcode-vm-{}", v.name);
     for attempt in 0..3 {
@@ -848,8 +889,8 @@ fn boot(
             .and_then(|l| l.local_addr())
             .map_err(|e| format!("no free port: {e}"))?
             .port();
-        let log = std::fs::File::create(&log_path)
-            .map_err(|e| format!("{}: {e}", log_path.display()))?;
+        let log =
+            std::fs::File::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
         let err = log.try_clone().map_err(|e| e.to_string())?;
         say(&format!(
             "booting the VM {} ({cpus} cpus, {memory}; console: {})…",
@@ -861,7 +902,14 @@ fn boot(
             .arg(&kernel)
             .arg("--disk")
             .arg(format!("{},format=overlay", disk.display()))
-            .args(["--append", &append, "--memory", &memory, "--cpus", &cpus.to_string()])
+            .args([
+                "--append",
+                &append,
+                "--memory",
+                &memory,
+                "--cpus",
+                &cpus.to_string(),
+            ])
             .args(["-p", &format!("127.0.0.1:{port}:22"), "--serial", "stdio"])
             .stdin(Stdio::piped())
             .stdout(log)
@@ -884,7 +932,12 @@ fn boot(
         ssh.push(format!("UserKnownHostsFile={}", dir.join("known_hosts").display()).into());
         ssh.extend(["-o".into(), format!("HostKeyAlias={alias}").into()]);
         if let Some(key) = &conf.key {
-            ssh.extend(["-i".into(), key.into(), "-o".into(), "IdentitiesOnly=yes".into()]);
+            ssh.extend([
+                "-i".into(),
+                key.into(),
+                "-o".into(),
+                "IdentitiesOnly=yes".into(),
+            ]);
         }
         ssh.push("root@127.0.0.1".into());
         let t = Instant::now();
@@ -1468,7 +1521,11 @@ find . {prune}-type f -newer "$2" -print | tr '\n' '\0' | xargs -0 sh -c '[ $# -
     /// The files of the working tree changed there since the last copy
     pub fn changes(&self) -> Result<Vec<Change>, String> {
         let _sync = self.lock_sync();
-        Ok(self.changes_unlocked()?.into_iter().map(|(c, _)| c).collect())
+        Ok(self
+            .changes_unlocked()?
+            .into_iter()
+            .map(|(c, _)| c)
+            .collect())
     }
 
     fn changes_unlocked(&self) -> Result<Vec<(Change, Remote)>, String> {
@@ -1528,7 +1585,10 @@ find . {prune}-type f -newer "$2" -print | tr '\n' '\0' | xargs -0 sh -c '[ $# -
                 let new = there.remove(&c.path).map(|(_, d)| d).unwrap_or_default();
                 let binary = |b: &[u8]| b.iter().take(8192).any(|&x| x == 0);
                 let lines = (!binary(&here) && !binary(&new)).then(|| {
-                    crate::tools::diff(&String::from_utf8_lossy(&here), &String::from_utf8_lossy(&new))
+                    crate::tools::diff(
+                        &String::from_utf8_lossy(&here),
+                        &String::from_utf8_lossy(&new),
+                    )
                 });
                 FileDiff { change: c, lines }
             })
@@ -1590,7 +1650,8 @@ find . {prune}-type f -newer "$2" -print | tr '\n' '\0' | xargs -0 sh -c '[ $# -
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&abs, std::fs::Permissions::from_mode(mode & 0o777));
+                let _ =
+                    std::fs::set_permissions(&abs, std::fs::Permissions::from_mode(mode & 0o777));
             }
             #[cfg(not(unix))]
             let _ = mode;
@@ -1668,7 +1729,10 @@ mod tests {
     fn marks_taken_out() {
         let mut d = Demux::new("vcodeabc");
         let mut marks = Vec::new();
-        let mut out = d.feed(b"\x1evcodeabc pid 42\x1e\nwarning: x\n\x1eother", &mut marks);
+        let mut out = d.feed(
+            b"\x1evcodeabc pid 42\x1e\nwarning: x\n\x1eother",
+            &mut marks,
+        );
         // a mark split between reads
         out.extend(d.feed(b"\nmore\n\x1evcodeab", &mut marks));
         out.extend(d.feed(b"c exit 3\x1e\nlate\n", &mut marks));
@@ -1723,7 +1787,10 @@ mod tests {
         let (files, ignore) = scan(&dir);
         let mut rels: Vec<_> = files.iter().map(|f| f.rel.as_str()).collect();
         rels.sort();
-        assert_eq!(rels, [".git/HEAD", ".gitignore", "src/.gitignore", "src/a.rs"]);
+        assert_eq!(
+            rels,
+            [".git/HEAD", ".gitignore", "src/.gitignore", "src/a.rs"]
+        );
         assert!(ignore.ignored("target", true));
         assert!(ignore.ignored("target/release/x", false));
         assert!(ignore.ignored("x.log", false));

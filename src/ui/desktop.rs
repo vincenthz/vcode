@@ -67,9 +67,9 @@ fn via(env: &dyn Fn(&str) -> Option<String>) -> Via {
 fn escape(via: Via, title: &str, body: &str, tmux: bool) -> String {
     let seq = match via {
         Via::Osc9 | Via::Command => format!("\x1b]9;{title}: {body}\x07"),
-        Via::Osc99 => format!(
-            "\x1b]99;i=vcode:d=0;{title}\x1b\\\x1b]99;i=vcode:d=1:p=body;{body}\x1b\\"
-        ),
+        Via::Osc99 => {
+            format!("\x1b]99;i=vcode:d=0;{title}\x1b\\\x1b]99;i=vcode:d=1:p=body;{body}\x1b\\")
+        }
         Via::Osc777 => format!("\x1b]777;notify;{};{body}\x07", title.replace(';', ",")),
     };
     if tmux {
@@ -144,13 +144,20 @@ mod tests {
         // in tmux: the system's locally, the terminal's over ssh
         let local = &[("TMUX", "/tmp/tmux"), ("TERM_PROGRAM", "iTerm.app")];
         assert_eq!(with(local), Via::Command);
-        let remote = &[("TMUX", "/tmp/tmux"), ("SSH_TTY", "x"), ("TERM", "xterm-kitty")];
+        let remote = &[
+            ("TMUX", "/tmp/tmux"),
+            ("SSH_TTY", "x"),
+            ("TERM", "xterm-kitty"),
+        ];
         assert_eq!(with(remote), Via::Osc99);
     }
 
     #[test]
     fn escapes() {
-        assert_eq!(escape(Via::Osc9, "vcode", "done", false), "\x1b]9;vcode: done\x07");
+        assert_eq!(
+            escape(Via::Osc9, "vcode", "done", false),
+            "\x1b]9;vcode: done\x07"
+        );
         assert_eq!(
             escape(Via::Osc777, "a;b", "done", false),
             "\x1b]777;notify;a,b;done\x07"
@@ -160,7 +167,10 @@ mod tests {
             "\x1bPtmux;\x1b\x1b]9;vcode: done\x07\x1b\\"
         );
         // the model's text can't end the escape, nor start one
-        assert_eq!(clean("ok\x07\x1b]0;pwned\x1b\\\n  next"), "ok ]0;pwned \\ next");
+        assert_eq!(
+            clean("ok\x07\x1b]0;pwned\x1b\\\n  next"),
+            "ok ]0;pwned \\ next"
+        );
         assert_eq!(clean(&"x".repeat(200)).chars().count(), 161);
     }
 }

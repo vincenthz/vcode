@@ -88,7 +88,7 @@ impl Theme {
                 // lavender
                 accent: Color::from_u32(0x88C0D0), // nord4
                 accent_mild: Color::from_u32(0x88C0D0),
-                cyan: Color::from_u32(0x8FBCBB),   // nord2
+                cyan: Color::from_u32(0x8FBCBB), // nord2
                 magenta: Color::from_u32(0x8FBCBB),
                 yellow: Color::from_u32(0xEBCB8B), // nord6
                 red: Color::from_u32(0xBF616A),    // nord1
@@ -201,14 +201,14 @@ pub struct Colors {
 
 /// What a color is used for.
 pub enum ColorPurpose {
-    Accent,        // bold title
-    AccentMild,    // non-bold accent
-    Cyan,          // user prefix
-    CyanBold,      // bold user prefix
-    Magenta,       // spinner, phases
-    Yellow,        // warnings, permissions
-    Red,           // errors, deletions
-    Green,         // additions, success
-    White,         // bullets
-    BlackOnBg,     // scroll indicator bg
+    Accent,     // bold title
+    AccentMild, // non-bold accent
+    Cyan,       // user prefix
+    CyanBold,   // bold user prefix
+    Magenta,    // spinner, phases
+    Yellow,     // warnings, permissions
+    Red,        // errors, deletions
+    Green,      // additions, success
+    White,      // bullets
+    BlackOnBg,  // scroll indicator bg
 }
