@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::roles::Role;
+use crate::skills;
 use crate::tools::Env;
 
 const BASE: &str = "\
@@ -127,6 +128,7 @@ pub fn system(env: &Env, subagents: bool, parallel: bool) -> String {
     };
     let mut s = BASE.replace("{TASK}", &task);
     environment(env, &mut s);
+    s.push_str(&skills::section(&env.skills, false));
     s
 }
 
@@ -136,6 +138,7 @@ pub fn subagent(env: &Env, role: Role) -> String {
         .replace("{ROLE}", role.name())
         .replace("{INSTRUCTIONS}", role.instructions());
     environment(env, &mut s);
+    s.push_str(&skills::section(&env.skills, false));
     s
 }
 
@@ -147,6 +150,7 @@ pub fn pilot(env: &Env, parallel: bool) -> String {
         if parallel { PILOT_PARALLEL } else { PILOT_ONE },
     );
     environment(env, &mut s);
+    s.push_str(&skills::section(&env.skills, true));
     s
 }
 
@@ -154,10 +158,7 @@ pub fn pilot(env: &Env, parallel: bool) -> String {
 /// sandbox, when the tools run in one (what is read of the project is read
 /// here, from the copy it was made of)
 fn environment(env: &Env, s: &mut String) {
-    let cwd = env
-        .sandbox
-        .as_ref()
-        .map_or(env.cwd.as_path(), |b| b.local.as_path());
+    let cwd = env.local();
     s.push_str("\n\n# Environment\n");
     s.push_str(&format!("- Working directory: {}\n", env.cwd.display()));
     match &env.sandbox {

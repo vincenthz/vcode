@@ -17,6 +17,7 @@ use biv::chat::ToolCall;
 use crate::procs::Procs;
 use crate::roles::Role;
 use crate::sandbox::{Mark, Sandbox};
+use crate::skills::{self, Skill};
 use similar::{ChangeTag, TextDiff};
 
 /// The functions the model can call
@@ -33,10 +34,12 @@ pub enum Tool {
     Task,
     /// the pilot's view of the project and its tasks: kept by the agent
     UpdatePlan,
+    /// the instructions of one of the workspace's skills
+    Skill,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 9] = [
+    pub const ALL: [Tool; 10] = [
         Tool::ReadFile,
         Tool::EditFile,
         Tool::WriteFile,
@@ -46,6 +49,7 @@ impl Tool {
         Tool::ListDir,
         Tool::Task,
         Tool::UpdatePlan,
+        Tool::Skill,
     ];
 
     /// The name the model calls it by
@@ -60,6 +64,7 @@ impl Tool {
             Tool::ListDir => "list_dir",
             Tool::Task => "task",
             Tool::UpdatePlan => "update_plan",
+            Tool::Skill => "skill",
         }
     }
 
@@ -74,7 +79,7 @@ impl Tool {
             Tool::EditFile | Tool::WriteFile => Kind::Edit,
             Tool::Bash => Kind::Exec,
             Tool::Task => Kind::Delegate,
-            Tool::UpdatePlan => Kind::Read,
+            Tool::UpdatePlan | Tool::Skill => Kind::Read,
         }
     }
 
@@ -104,6 +109,9 @@ impl Tool {
             }
             Tool::Task => {
                 r#"{"type": "function", "function": {"name": "task", "description": "Give a task to a subagent, which starts knowing nothing of this conversation and works in a context of its own; its final report is the result. Kinds of subagents: explore investigates the code and answers questions, changing nothing; implement makes one change, then builds and tests it; verify checks a change or a claim independently (builds, tests, runs) and reports PASS or FAIL with evidence; review reviews changes for bugs and differences from what was asked; formalize makes requirements precise (invariants, edge cases, examples) and encodes them as tests; document writes or updates documentation; general does anything else. The prompt must be complete: the goal, what is already known (files, facts, decisions), constraints, and what to report.", "parameters": {"type": "object", "properties": {"agent": {"type": "string", "enum": ["explore", "implement", "verify", "review", "formalize", "document", "general"], "description": "The kind of subagent, general by default"}, "description": {"type": "string", "description": "What the subagent does, in 3 to 6 words, shown to the user"}, "prompt": {"type": "string", "description": "The task, complete and self-contained"}}, "required": ["agent", "description", "prompt"]}}}"#
+            }
+            Tool::Skill => {
+                r#"{"type": "function", "function": {"name": "skill", "description": "Load the instructions of one of the project's skills, listed in the system prompt under Skills. Call it before working on a request that matches a skill's description, then follow the instructions it returns.", "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "The skill's name, as listed"}}, "required": ["name"]}}}"#
             }
             Tool::UpdatePlan => {
                 r#"{"type": "function", "function": {"name": "update_plan", "description": "Record your view of the project and the plan of the work, replacing the previous ones. Call it once you know enough to plan, and again whenever a task starts, ends, fails or changes. The user sees it, and it is kept when the conversation is compacted.", "parameters": {"type": "object", "properties": {"overview": {"type": "string", "description": "What matters about the project for this work, in a few lines: what it is, its structure and key files, conventions, decisions made"}, "tasks": {"type": "string", "description": "The tasks, one per line, each starting with [ ] to do, [~] in progress, [x] done, or [!] blocked or failed"}}, "required": ["overview", "tasks"]}}}"#
@@ -178,6 +186,7 @@ enum Op {
     List {
         path: PathBuf,
     },
+    Skill(Skill),
 }
 
 /// A line of a diff
@@ -211,6 +220,8 @@ pub struct Env {
     pub owner: String,
     /// where the tools run when not here: `cwd` is then its work directory
     pub sandbox: Option<Arc<Sandbox>>,
+    /// the workspace's skills, found when vcode started
+    pub skills: Arc<[Skill]>,
 }
 
 fn arg<'a>(call: &'a ToolCall, name: &str) -> Option<&'a str> {
@@ -272,6 +283,14 @@ impl Env {
                 "stream did not contain valid UTF-8",
             )
         })
+    }
+
+    /// The project's directory here: the working directory, or what the
+    /// sandbox's copy was made of
+    pub fn local(&self) -> &Path {
+        self.sandbox
+            .as_ref()
+            .map_or(self.cwd.as_path(), |s| s.local.as_path())
     }
 
     /// A path as shown: relative to the working directory when inside it
@@ -399,6 +418,17 @@ impl Env {
                 let title = format!("List {}", self.show(&path));
                 plan(title, Op::List { path })
             }
+            Tool::Skill => {
+                let name = required(call, "name")?.trim().trim_start_matches('/');
+                let skill = self.skills.iter().find(|s| s.name == name).ok_or_else(|| {
+                    let names: Vec<_> = self.skills.iter().map(|s| s.name.as_str()).collect();
+                    match names.is_empty() {
+                        true => "this project has no skills".to_string(),
+                        false => format!("no skill {name}, one of {}", names.join(", ")),
+                    }
+                })?;
+                plan(format!("Skill {name}"), Op::Skill(skill.clone()))
+            }
         })
     }
 
@@ -444,6 +474,13 @@ impl Env {
             Op::Grep { re, root, include } => Ok(self.grep(&re, &root, include.as_ref())),
             Op::Glob { glob, root } => Ok(self.glob(&glob, &root)),
             Op::List { path } => self.list(&path),
+            Op::Skill(skill) => skills::instructions(self.local(), &skill)
+                .map(|text| Output {
+                    summary: format!("{} lines", text.lines().count()),
+                    text: skills::loaded(&skill, &self.show(&self.cwd.join(&skill.dir)), &text),
+                    ok: true,
+                })
+                .map_err(|e| format!("{}: {e}", skill.file().display())),
         };
         result.unwrap_or_else(failure)
     }
@@ -954,6 +991,7 @@ pub fn shell(cwd: &Path, command: &str, procs: &Procs, sandbox: Option<Arc<Sandb
         procs: procs.clone(),
         owner: "you".into(),
         sandbox,
+        skills: Arc::default(),
     };
     env.bash(command, Duration::from_secs(600), &mut |_| {})
 }
@@ -1125,6 +1163,7 @@ mod tests {
                 procs: Procs::default(),
                 owner: "agent".into(),
                 sandbox: None,
+                skills: Arc::default(),
             },
             dir,
         )
@@ -1222,6 +1261,31 @@ mod tests {
             replace("a\r\nb\r\n", "a\nb", "c\nd", false).unwrap(),
             "c\r\nd\r\n"
         );
+    }
+
+    #[test]
+    fn skill() {
+        let (mut env, dir) = env();
+        let no = env.plan(&call("skill", &[("name", "lint")]));
+        assert_eq!(no.err().unwrap(), "this project has no skills");
+        std::fs::create_dir_all(dir.join(".agents/skills/lint")).unwrap();
+        std::fs::write(
+            dir.join(".agents/skills/lint/SKILL.md"),
+            "---\nname: lint\ndescription: Lint the code.\n---\nRun ./check.sh here.\n",
+        )
+        .unwrap();
+        env.skills = crate::skills::find(&dir).into();
+        let out = run(&env, call("skill", &[("name", "/lint")]));
+        assert!(out.ok, "{}", out.text);
+        assert!(out.text.contains("Run ./check.sh here."), "{}", out.text);
+        assert!(
+            out.text.contains("directory=\".agents/skills/lint\""),
+            "{}",
+            out.text
+        );
+        assert_eq!(Tool::Skill.kind(), Kind::Read);
+        let other = env.plan(&call("skill", &[("name", "deploy")]));
+        assert_eq!(other.err().unwrap(), "no skill deploy, one of lint");
     }
 
     #[test]
@@ -1403,6 +1467,7 @@ mod tests {
             procs: Procs::default(),
             owner: "agent".into(),
             sandbox: Some(sb.clone()),
+            skills: Arc::default(),
         };
         let out = run(&env, call("read_file", &[("path", "src/a.rs")]));
         assert!(out.text.contains("println!(\"hi\")"), "{}", out.text);
@@ -1589,6 +1654,7 @@ mod tests {
         assert!(said.iter().any(|s| s.contains("notes.txt")), "{said:?}");
         let env = Env {
             sandbox: Some(sb.clone()),
+            skills: Arc::default(),
             cwd: sb.root.clone(),
             ..env
         };

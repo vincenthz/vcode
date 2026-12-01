@@ -8,6 +8,7 @@ mod prompt;
 mod remote;
 mod roles;
 mod sandbox;
+mod skills;
 mod tar;
 mod tools;
 mod trace;
@@ -47,7 +48,8 @@ usage: vcode [options] [directory]
                            [default: hf.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF:Q8_0
                            if downloaded, else hf.co/unsloth/Qwen3.8-27B-GGUF:Q4_1]
   -p, --prompt <text>      do one task without the interface, printing the
-                           transcript, then exit
+                           transcript, then exit; \"/SKILL args\" uses one of
+                           the project's skills
   -y, --yolo               run commands and edit files without asking
   -P, --pilot              pilot mode: the agent only plans and directs
                            subagents (explore, implement, verify, review,
@@ -101,7 +103,10 @@ usage: vcode [options] [directory]
   -h, --help
 
 The directory, the current one by default, is where the agent works. Its
-AGENTS.md (or VCODE.md, CLAUDE.md) goes into the system prompt.";
+AGENTS.md (or VCODE.md, CLAUDE.md) goes into the system prompt, with its
+skills: the SKILL.md of each directory in .agents/skills, .vcode/skills or
+.claude/skills. Only the directory's skills are used, not those of the user's
+home directory.";
 
 /// Where the model runs
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +150,7 @@ fn parse_args() -> Result<Args, String> {
             sandbox: None,
             remote: conv::Servers::default(),
             local: true,
+            skills: Arc::default(),
         },
         compute: Compute::Auto,
         prompt: None,
@@ -369,6 +375,7 @@ fn main() {
         }
     });
     args.cfg.sandbox = sandbox.clone();
+    args.cfg.skills = skills::find(&args.cfg.cwd).into();
     let collective = match servers(args.compute, &args.cfg.model, args.prompt.is_some()) {
         Ok((remote, local, collective)) => {
             args.cfg.remote = remote;
@@ -388,7 +395,16 @@ fn main() {
     let (msg_tx, msg_rx) = channel();
     agent::spawn(args.cfg.clone(), cmd_rx, msg_tx.clone(), stop.clone());
 
-    if let Some(prompt) = args.prompt {
+    if let Some(mut prompt) = args.prompt {
+        if let Some((skill, rest)) = skills::typed(&args.cfg.skills, &prompt) {
+            prompt = match skills::message(&args.cfg.cwd, skill, rest) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            };
+        }
         let status = headless(&prompt, yolo, cmd_tx, msg_rx);
         // what commands left running in the background
         procs.kill_all();
@@ -415,6 +431,7 @@ fn main() {
         procs: procs.clone(),
         sandbox: sandbox.clone(),
         collective,
+        skills: args.cfg.skills.clone(),
     };
     let result = ui::run(opts, cmd_tx, msg_tx, msg_rx, stop);
     // the commands running, and those left in the background

@@ -42,6 +42,7 @@ the tests again) takes 12 s with it, 35 s with the 27B.
 | `bash` | a command in the working directory, with a timeout | yes |
 | `task` | gives a task to a subagent, see below | no (its calls do) |
 | `update_plan` | the pilot's view of the project and its task list | no |
+| `skill` | the instructions of one of the project's skills, see below | no |
 
 The permission mode (shift+tab) goes from *ask before edits and commands* to
 *accept edits* to *accept everything*; `-y` starts in the last one. When
@@ -51,6 +52,31 @@ refuses (the model is told and goes on), `esc` refuses and stops the turn.
 The system prompt holds the working directory, platform, date, git branch and
 top-level entries, and the project's `AGENTS.md` (or `VCODE.md`, `CLAUDE.md`).
 It is processed once at startup and saved, so `/clear` is instant.
+
+## Skills
+
+A skill is instructions for a kind of task, kept in the project: a directory
+with a `SKILL.md`, whose front matter gives its name and when to use it, next
+to the scripts or references it needs.
+
+```markdown
+---
+name: release
+description: Cut a release. Use when asked to release or publish a version.
+---
+1. Run `scripts/bump.sh VERSION` (in this skill's directory) ...
+```
+
+vcode finds them, at startup, in the working directory's `.agents/skills/`,
+`.vcode/skills/` and `.claude/skills/` (the first wins for a name): only the
+workspace's skills, never those of the user's home directory. Their names and
+descriptions go into the system prompt, and the model loads a skill's
+instructions with the `skill` tool when a request matches it; so do the
+subagents, and the pilot is told to name the skill in a task's prompt.
+`/release 0.4.0` gives the model the skill's instructions for that request,
+`/skills` lists them, and `-p "/release 0.4.0"` works too. A skill without a
+description, or whose name isn't one word (letters, digits, `-`, `_`, `.`),
+is left out.
 
 ## Subagents
 
@@ -298,7 +324,8 @@ fails it. vcode built without the `collective` feature (`cargo build
 
 Commands: `/clear`, `/ps`, `/collective`, `/compact` (replace the conversation with the model's
 summary of it, which also happens by itself at 80% of the context), `/pilot`,
-`/think`, `/nothink`, `/mode`, `/context`, `/bell`, `/notify`, `/sandbox`, `/help`, `/quit`.
+`/think`, `/nothink`, `/mode`, `/context`, `/bell`, `/notify`, `/sandbox`, `/skills`, `/help`, `/quit`,
+and `/NAME` for each of the project's skills.
 
 The context is 256k tokens by default (`-c`), at most the model's; a session
 allocates its whole KV cache up front, about 6.5 GB with the 35B-A3B at 256k.
@@ -321,6 +348,7 @@ tasks that start from then on. Sizes are tokens, or with `k` or `m`.
 | `src/conv.rs` | conversations with the model, here (a chat on the engine) or on a server, and the saved system prompts |
 | `src/remote/` | vcode servers: the protocol (`wire`), a server's side (`server`, `serve`, `models`: what it has) and a client's (`client`, `pool`: the servers and where a conversation goes), the collective's files and commands (`member`, `cli`, and `setup`: `/collective` in the interface) |
 | `src/prompt.rs` | the system prompts: agent, pilot, subagents |
+| `src/skills.rs` | the workspace's skills: found, their front matter read, loaded and listed |
 | `src/ui/mod.rs` | the ratatui interface: transcript, approvals, status |
 | `src/ui/text.rs` | word wrapping, a little Markdown |
 | `src/ui/input.rs` | the multi-line input with history |

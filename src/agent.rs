@@ -73,6 +73,8 @@ pub struct Config {
     pub remote: Servers,
     /// the model loaded here: false when every conversation is on a server
     pub local: bool,
+    /// the workspace's skills
+    pub skills: Arc<[crate::skills::Skill]>,
 }
 
 /// From the interface to the agent
@@ -284,6 +286,7 @@ fn main_options(
         let tools = Tool::ALL
             .into_iter()
             .filter(|&t| t != Tool::UpdatePlan && (subagents || t != Tool::Task))
+            .filter(|&t| t != Tool::Skill || !env.skills.is_empty())
             .collect();
         (crate::prompt::system(env, subagents, parallel), tools)
     };
@@ -496,6 +499,7 @@ fn session<'m>(
         procs: cfg.procs.clone(),
         owner: "agent".into(),
         sandbox: cfg.sandbox.clone(),
+        skills: cfg.skills.clone(),
     };
     let opts = main_options(&base, &env, cfg.pilot, subagents, parallel);
     let context = opts.context;
@@ -1304,7 +1308,11 @@ impl<'m> Worker<'m> {
         let base = self.sub_base.clone().ok_or("no subagents")?;
         Ok(ChatOptions {
             system: Some(crate::prompt::subagent(&self.env, role)),
-            tools: definitions(role.tools()),
+            tools: definitions(
+                role.tools()
+                    .into_iter()
+                    .chain((!self.env.skills.is_empty()).then_some(Tool::Skill)),
+            ),
             ..base
         })
     }
@@ -1322,6 +1330,7 @@ impl<'m> Worker<'m> {
                 procs: self.env.procs.clone(),
                 owner: format!("{} #{task}", role.name()),
                 sandbox: self.env.sandbox.clone(),
+                skills: self.env.skills.clone(),
             },
             ids: self.ids.clone(),
             sampling: SamplerConfig {

@@ -34,11 +34,12 @@ use crate::agent::{Cmd, Decision, Msg};
 use crate::conv::Collective;
 use crate::procs::{Info, Procs};
 use crate::sandbox::Sandbox;
+use crate::skills::{self, Skill};
 use crate::tools::{DiffLine, Kind, Tool, clip};
 use input::Input;
 use text::{markdown, width, wrap, wrap_plain};
 
-const COMMANDS: [(&str, &str); 17] = [
+const COMMANDS: [(&str, &str); 18] = [
     ("/help", "keys and commands"),
     ("/clear", "start a new conversation"),
     (
@@ -84,9 +85,13 @@ const COMMANDS: [(&str, &str); 17] = [
         "/collective",
         "this machine in a collective, and its vcode servers: /collective found RELAY, join INVITE, server join [INVITE], relay [ADDR], leave, servers, info (the relay checked, and why the servers aren't used), key; for an admin: invite client|server [NAME], pending, approve NAME, deny NAME, revoke NAME (/collective help)",
     ),
+    ("/skills", "the project's skills; /NAME [what for] uses one"),
     ("/quit", "exit"),
     ("/exit", "exit"),
 ];
+
+/// Suggestions shown at most under the input
+const MAX_SUGGESTIONS: usize = 16;
 
 const HELP_KEYS: &str = "\
 enter send · shift+enter, alt+enter, ctrl+j or \\ then enter: new line
@@ -225,6 +230,8 @@ pub struct Options {
     pub sandbox: Option<Arc<Sandbox>>,
     /// `/collective`, unless built without collectives
     pub collective: Option<Arc<dyn Collective>>,
+    /// the workspace's skills, each a command
+    pub skills: Arc<[Skill]>,
 }
 
 struct App {
@@ -244,6 +251,7 @@ struct App {
     sandbox: Option<Arc<Sandbox>>,
     /// `/collective`, unless built without collectives
     collective: Option<Arc<dyn Collective>>,
+    skills: Arc<[Skill]>,
     /// the join requests the user was told of
     told_waiting: Vec<String>,
     /// the shell commands running
@@ -372,6 +380,7 @@ impl App {
             cwd: opts.cwd,
             sandbox: opts.sandbox,
             collective: opts.collective,
+            skills: opts.skills,
             told_waiting: Vec::new(),
             procs: opts.procs,
             ps: None,
@@ -1060,16 +1069,23 @@ impl App {
         }
     }
 
-    /// The commands matching what is typed
-    fn suggestions(&self) -> Vec<(&'static str, &'static str)> {
+    /// The commands matching what is typed, the project's skills after them
+    fn suggestions(&self) -> Vec<(String, String)> {
         let t = self.input.text.as_str();
         if !t.starts_with('/') || t.contains(char::is_whitespace) {
             return Vec::new();
         }
+        let skills = self
+            .skills
+            .iter()
+            .filter(|s| !COMMANDS.iter().any(|(c, _)| c[1..] == s.name))
+            .map(|s| (format!("/{}", s.name), s.description.clone()));
         COMMANDS
             .iter()
-            .copied()
-            .filter(|(c, _)| c.starts_with(t) && *c != t)
+            .map(|(c, d)| (c.to_string(), d.to_string()))
+            .chain(skills)
+            .filter(|(c, _)| c.starts_with(t) && c != t)
+            .take(MAX_SUGGESTIONS)
             .collect()
     }
 
@@ -1095,10 +1111,59 @@ impl App {
             self.queue.push_back(text);
             return;
         }
-        self.push(Entry::User(trimmed.to_string()));
+        self.send(trimmed.to_string(), text);
+    }
+
+    /// A message to the model, shown as `shown`
+    fn send(&mut self, shown: String, text: String) {
+        self.push(Entry::User(shown));
         self.phase = Phase::Prompt;
         self.busy_since = Some(Instant::now());
         let _ = self.cmd.send(Cmd::Send(text));
+    }
+
+    /// `/NAME args`: the project's skill NAME, for `args`; queued while the
+    /// model works, like a message
+    fn use_skill(&mut self, line: &str) -> bool {
+        let Some((skill, args)) = skills::typed(&self.skills, line) else {
+            return false;
+        };
+        let (skill, args) = (skill.clone(), args.to_string());
+        match self.phase {
+            Phase::Idle => match skills::message(&self.cwd, &skill, &args) {
+                Ok(text) => self.send(line.to_string(), text),
+                Err(e) => {
+                    self.push(Entry::Error(e));
+                }
+            },
+            Phase::Dead => self.notify("no model loaded"),
+            _ => self.queue.push_back(line.to_string()),
+        }
+        true
+    }
+
+    /// `/skills`: the project's skills
+    fn list_skills(&mut self) {
+        if self.skills.is_empty() {
+            let dirs: Vec<_> = skills::DIRS.iter().map(|d| format!("{d}/NAME")).collect();
+            self.push(Entry::Info(format!(
+                "this project has no skills: a skill is a SKILL.md, with a name and a \
+                 description in its front matter, in {} (found when vcode starts)",
+                dirs.join(", ")
+            )));
+            return;
+        }
+        let w = self.skills.iter().map(|s| s.name.len()).max().unwrap_or(0) + 1;
+        let mut s = String::from("skills of this project, /NAME [what for] uses one:\n");
+        for k in self.skills.iter() {
+            s.push_str(&format!(
+                "  /{:<w$} {} ({})\n",
+                k.name,
+                clip(&k.description, 200),
+                k.dir.display()
+            ));
+        }
+        self.push(Entry::Info(s.trim_end().to_string()));
     }
 
     fn command(&mut self, line: &str) {
@@ -1264,6 +1329,8 @@ impl App {
             "/debug" => self.debug(line[name.len()..].trim()),
             "/sandbox" => self.sandbox_command(line[name.len()..].trim()),
             "/collective" => self.collective_command(line[name.len()..].trim()),
+            "/skills" => self.list_skills(),
+            _ if self.use_skill(line) => {}
             _ => self.notify(format!("unknown command {name}, /help lists them")),
         }
     }
@@ -1525,7 +1592,7 @@ impl App {
             .map(|(c, d)| {
                 Line::from(vec![
                     Span::styled(format!("  {c:<10} "), themed!(self, Cyan)),
-                    Span::styled(*d, DIM),
+                    Span::styled(d.clone(), DIM),
                 ])
             })
             .collect();
@@ -2635,6 +2702,7 @@ mod tests {
             procs: Procs::default(),
             sandbox: None,
             collective: None,
+            skills: Arc::default(),
         };
         let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
         app.message(Msg::Idle);
@@ -2678,6 +2746,7 @@ mod tests {
             procs: Procs::default(),
             sandbox: None,
             collective: None,
+            skills: Arc::default(),
         };
         let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
         app.message(Msg::Ready {
@@ -2766,6 +2835,7 @@ mod tests {
             procs: Procs::default(),
             sandbox: None,
             collective: None,
+            skills: Arc::default(),
         };
         let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
         app.message(Msg::Idle);
@@ -2829,6 +2899,7 @@ mod tests {
             procs: Procs::default(),
             sandbox: None,
             collective: None,
+            skills: Arc::default(),
         };
         let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
         app.message(Msg::Idle);
@@ -2869,6 +2940,57 @@ mod tests {
     }
 
     #[test]
+    fn skills_as_commands() {
+        let dir = std::env::temp_dir().join(format!("vcode-ui-skills-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".claude/skills/release")).unwrap();
+        std::fs::write(
+            dir.join(".claude/skills/release/SKILL.md"),
+            "---\nname: release\ndescription: Cut a release of the crate.\n---\nBump the version.\n",
+        )
+        .unwrap();
+        let (cmd, cmds) = channel();
+        let (own, _) = channel();
+        let opts = Options {
+            cwd: dir.clone(),
+            thinking: false,
+            accept_all: false,
+            mouse: false,
+            bell: false,
+            desktop: false,
+            theme: Theme::default(),
+            procs: Procs::default(),
+            sandbox: None,
+            collective: None,
+            skills: skills::find(&dir).into(),
+        };
+        let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
+        app.message(Msg::Idle);
+        typed(&mut app, "/rel");
+        assert!(screen(&mut app, 80, 20).contains("Cut a release of the crate."));
+        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.input.text, "/release ");
+        typed(&mut app, "0.2.0");
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let Ok(Cmd::Send(text)) = cmds.try_recv() else {
+            panic!("no message sent");
+        };
+        assert!(text.contains("Bump the version."), "{text}");
+        assert!(text.ends_with("for this: 0.2.0"), "{text}");
+        assert!(matches!(app.entries.last(), Some(Entry::User(t)) if t == "/release 0.2.0"));
+        // while the model works, queued like a message
+        typed(&mut app, "/release");
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(cmds.try_recv().is_err());
+        assert_eq!(app.queue.len(), 1);
+        typed(&mut app, "/skills");
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            matches!(app.entries.last(), Some(Entry::Info(t)) if t.contains("/release") && t.contains(".claude/skills/release"))
+        );
+    }
+
+    #[test]
     fn tasks_at_once() {
         let (cmd, _cmds) = channel();
         let (own, _) = channel();
@@ -2883,6 +3005,7 @@ mod tests {
             procs: Procs::default(),
             sandbox: None,
             collective: None,
+            skills: Arc::default(),
         };
         let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
         app.message(Msg::Idle);
@@ -2987,6 +3110,7 @@ mod tests {
             procs: Procs::default(),
             sandbox: None,
             collective: None,
+            skills: Arc::default(),
         };
         let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
         app.message(Msg::Pilot(true));
@@ -3019,6 +3143,7 @@ mod tests {
             procs: procs.clone(),
             sandbox: None,
             collective: None,
+            skills: Arc::default(),
         };
         let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
         app.message(Msg::Idle);
@@ -3079,6 +3204,7 @@ mod tests {
             procs: Procs::default(),
             sandbox: None,
             collective: None,
+            skills: Arc::default(),
         };
         let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
         // not the system's, in a test
@@ -3193,6 +3319,7 @@ mod tests {
             procs: Procs::default(),
             sandbox: None,
             collective: None,
+            skills: Arc::default(),
         };
         let mut app = App::new(opts, cmd, own, stop.clone());
         app.message(Msg::Idle);
