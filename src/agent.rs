@@ -56,6 +56,8 @@ pub struct Config {
     /// the main agent only directs subagents
     pub pilot: bool,
     pub max_tokens: usize,
+    /// tool calls answered per message, at most
+    pub max_steps: usize,
     pub thinking: bool,
     pub effort: ReasoningEffort,
     pub draft: Option<usize>,
@@ -194,8 +196,6 @@ pub enum Msg {
     Pilot(bool),
 }
 
-/// Tool calls answered in one request before stopping
-const MAX_STEPS: usize = 60;
 /// Tasks given in one request by the pilot before stopping
 const MAX_PILOT_STEPS: usize = 100;
 /// Characters of a subagent's report given to the main agent at most
@@ -544,6 +544,7 @@ fn session<'m>(
         base,
         subagents,
         max_context: setup.max_context,
+        max_steps: cfg.max_steps,
         carry: Vec::new(),
         worker: Worker {
             local,
@@ -650,6 +651,8 @@ struct Agent<'m> {
     subagents: bool,
     /// tokens of the model's context, at most
     max_context: usize,
+    /// tool calls answered per message, at most
+    max_steps: usize,
     /// text to put before the next message: a summary, command outputs
     carry: Vec<String>,
     worker: Worker<'m>,
@@ -1747,9 +1750,9 @@ impl Agent<'_> {
             text = format!("{carry}\n\n{text}");
         }
         let max = if self.pilot {
-            MAX_PILOT_STEPS
+            self.max_steps.max(MAX_PILOT_STEPS)
         } else {
-            MAX_STEPS
+            self.max_steps
         };
         let (end, steps) = self.worker.converse(self.chat.as_mut(), text, max);
         match end {

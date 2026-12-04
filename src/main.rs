@@ -64,6 +64,8 @@ usage: vcode [options] [directory]
                            passes batched on the engine; 1 for one at a time
                            [default: 4]
   -n, --max-tokens <n>     tokens per answer, reasoning included [default: 16384]
+      --max-steps <n>      tool calls the agent answers per message, at most
+                           [default: 128]
       --cpu                run on the CPU instead of the GPU
   -d, --draft <n>          tokens drafted per step by the MTP head [default: engine's]
   -l, --lookup <n>         tokens proposed per step from the conversation, which
@@ -139,6 +141,7 @@ fn parse_args() -> Result<Args, String> {
             sub_context: 128 << 10,
             pilot: false,
             max_tokens: 16384,
+            max_steps: 128,
             thinking: true,
             effort: ReasoningEffort::Medium,
             draft: None,
@@ -192,6 +195,12 @@ fn parse_args() -> Result<Args, String> {
                 }
             }
             "-n" | "--max-tokens" => a.cfg.max_tokens = num(&flag, val()?)?,
+            "--max-steps" => {
+                a.cfg.max_steps = num(&flag, val()?)?;
+                if a.cfg.max_steps == 0 {
+                    return Err("--max-steps: at least 1".into());
+                }
+            }
             "--cpu" => a.cfg.cpu = true,
             "-d" | "--draft" => a.cfg.draft = Some(num(&flag, val()?)?),
             "-l" | "--lookup" => a.cfg.lookup = num(&flag, val()?)?,
