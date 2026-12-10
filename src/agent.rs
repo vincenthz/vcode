@@ -37,7 +37,9 @@ use biv::sampler::SamplerConfig;
 use biv::tokenizer::Tokenizer;
 
 use crate::conv::{self, Conversation, Local, Opened, Prefixes, Remote, Servers};
+use crate::json::{Value, obj};
 use crate::roles::Role;
+use crate::session::{self, Level, Log, Source, Titled};
 use crate::tools::{self, DiffLine, Env, Kind, Tool};
 use crate::trace::{self, Stream, Tag};
 
@@ -75,14 +77,48 @@ pub struct Config {
     pub local: bool,
     /// the workspace's skills
     pub skills: Arc<[crate::skills::Skill]>,
+    /// how much of the sessions is kept
+    pub record: Level,
+    /// the session to go on with at startup: its id
+    pub resume: Option<String>,
+    /// `-p`: one task, without the interface
+    pub headless: bool,
+    /// what the command line said, which a session resumed at startup keeps
+    pub given: Given,
+}
+
+/// Settings given on the command line: a session resumed at startup keeps
+/// them, rather than its own
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Given {
+    pub context: bool,
+    pub sub_context: bool,
+    pub thinking: bool,
+    pub pilot: bool,
+}
+
+/// A `!` command of the user, run
+#[derive(Debug, Clone)]
+pub struct ShellRun {
+    pub cmd: String,
+    pub ok: bool,
+    pub output: String,
 }
 
 /// From the interface to the agent
 pub enum Cmd {
-    /// a message of the user
-    Send(String),
-    /// output to give the model with the next message, e.g. of a `!` command
-    Context(String),
+    /// a message of the user, as it goes to the model, and as shown (a
+    /// skill's `/NAME args` rather than its instructions)
+    Send {
+        text: String,
+        shown: String,
+    },
+    /// output to give the model with the next message, e.g. of a `!`
+    /// command (`shell`)
+    Context {
+        text: String,
+        shell: Option<ShellRun>,
+    },
     /// forget the conversation
     Clear,
     /// replace the conversation with a summary of it
@@ -96,6 +132,14 @@ pub enum Cmd {
         sub: bool,
         tokens: usize,
     },
+    /// go on with the session of this id (or title)
+    Resume(String),
+    /// say what the session is
+    Session,
+    /// keep this much of the session from now on
+    Record(Level),
+    /// name the session
+    Rename(String),
 }
 
 /// The user's answer to a tool call that needs approval
@@ -192,6 +236,30 @@ pub enum Msg {
     },
     /// pilot mode is on or off
     Pilot(bool),
+    /// a message of the user, shown again from a session
+    User(String),
+    /// the model's reasoning, shown again from a session: done, after `secs`
+    Thought {
+        text: String,
+        secs: f64,
+    },
+    /// a `!` command, shown again from a session
+    ShellRan {
+        cmd: String,
+        ok: bool,
+        output: String,
+    },
+    /// a session is resumed: the transcript shown is replaced by its own,
+    /// in the messages that follow
+    Resumed {
+        thinking: bool,
+    },
+    /// the session going on: its id once it has one
+    Session {
+        id: Option<String>,
+        title: String,
+        level: Level,
+    },
 }
 
 /// Tool calls answered in one request before stopping
@@ -200,6 +268,8 @@ const MAX_STEPS: usize = 60;
 const MAX_PILOT_STEPS: usize = 100;
 /// Characters of a subagent's report given to the main agent at most
 const MAX_REPORT: usize = 20_000;
+/// Characters of a call's output kept in the session, for its transcript
+const MAX_RECORDED_OUTPUT: usize = 64 * 1024;
 /// Context used past which the conversation is compacted before a message,
 /// and the model told to wrap up during a turn
 const COMPACT_AT: f64 = 0.8;
@@ -506,7 +576,7 @@ fn session<'m>(
     let sub_context = sub_base.as_ref().map_or(0, |o| o.context);
     let _ = tx.send(Msg::Ready {
         model: setup.name.clone(),
-        backend: setup.backend,
+        backend: setup.backend.clone(),
         context,
         sub_context,
     });
@@ -536,8 +606,19 @@ fn session<'m>(
         )));
     }
     let _ = tx.send(Msg::Pilot(cfg.pilot));
-    let _ = tx.send(Msg::Idle);
 
+    let source = if cfg.headless {
+        Source::Headless
+    } else {
+        Source::Interactive
+    };
+    let log = Log::new(Default::default(), cfg.cwd.clone(), source, cfg.record);
+    let _ = tx.send(Msg::Session {
+        id: None,
+        title: String::new(),
+        level: cfg.record,
+    });
+    let vocab = local.as_ref().map(|l| vocab_id(l.tok));
     let mut agent = Agent {
         chat,
         pilot: cfg.pilot,
@@ -545,6 +626,10 @@ fn session<'m>(
         subagents,
         max_context: setup.max_context,
         carry: Vec::new(),
+        model_spec: cfg.model.clone(),
+        model_name: setup.name.clone(),
+        backend: setup.backend.clone(),
+        vocab,
         worker: Worker {
             local,
             remote: cfg.remote.clone(),
@@ -563,11 +648,16 @@ fn session<'m>(
             plan_fresh: false,
             seen: Vec::new(),
             trace: Tag::new(0),
+            log,
         },
     };
+    if let Some(id) = &cfg.resume {
+        agent.resume(id, cfg.given);
+    }
+    let _ = tx.send(Msg::Idle);
     for cmd in rx {
         match cmd {
-            Cmd::Send(text) => {
+            Cmd::Send { text, shown } => {
                 agent.worker.stop.store(false, Ordering::SeqCst);
                 if agent.room() > Room::Plenty {
                     agent
@@ -575,13 +665,17 @@ fn session<'m>(
                         .info("context almost full, compacting the conversation".into());
                     agent.compact();
                 }
-                agent.request(text);
+                agent.request(text, shown);
                 let _ = tx.send(Msg::Idle);
+                if !cfg.headless {
+                    agent.name_session();
+                }
             }
-            Cmd::Context(text) => agent.carry.push(text),
+            Cmd::Context { text, shell } => agent.add_carry(text, shell, false),
             Cmd::Clear => {
                 agent.clear();
                 agent.carry.clear();
+                agent.new_session();
                 let _ = tx.send(Msg::Idle);
             }
             Cmd::Compact => {
@@ -590,16 +684,13 @@ fn session<'m>(
                 let _ = tx.send(Msg::Idle);
             }
             Cmd::Thinking(on) => {
-                agent.base.thinking = on;
-                let max_tokens = agent.chat.opts().max_tokens;
-                agent.chat.set_reply(on, max_tokens);
-                if let Some(o) = &mut agent.worker.sub_base {
-                    o.thinking = on;
-                }
+                agent.think(on);
+                agent.setting("thinking", on.into());
             }
             Cmd::Pilot(on) => {
                 agent.worker.stop.store(false, Ordering::SeqCst);
                 agent.switch(on);
+                agent.new_session();
                 let _ = tx.send(Msg::Pilot(agent.pilot));
                 let _ = tx.send(Msg::Idle);
             }
@@ -607,6 +698,17 @@ fn session<'m>(
                 agent.resize(sub, tokens);
                 let _ = tx.send(Msg::Idle);
             }
+            Cmd::Resume(id) => {
+                agent.worker.stop.store(false, Ordering::SeqCst);
+                agent.resume(&id, Given::default());
+                let _ = tx.send(Msg::Idle);
+            }
+            Cmd::Session => {
+                let s = agent.worker.log.lock().describe();
+                agent.worker.send(Msg::Info(s));
+            }
+            Cmd::Record(level) => agent.record_level(level),
+            Cmd::Rename(title) => agent.rename(&title),
         }
     }
     Ok(())
@@ -652,6 +754,13 @@ struct Agent<'m> {
     max_context: usize,
     /// text to put before the next message: a summary, command outputs
     carry: Vec<String>,
+    /// the model, as `-m` names it, and as its GGUF does
+    model_spec: String,
+    model_name: String,
+    /// where it runs, as shown
+    backend: String,
+    /// its vocabulary, when it runs here: the sessions whose tokens it reads
+    vocab: Option<String>,
     worker: Worker<'m>,
 }
 
@@ -691,6 +800,8 @@ struct Worker<'m> {
     seen: Vec<String>,
     /// the agent's number and its prompts so far, in the trace
     trace: Tag,
+    /// the session, which the subagents' calls are recorded in too
+    log: Log,
 }
 
 /// What a subagent's [`Worker`] is made of, but the engine and the
@@ -705,6 +816,7 @@ struct Seed {
     task: usize,
     /// the subagent's number in the trace
     agent: usize,
+    log: Log,
 }
 
 /// A task given, and shown: what the subagent works on
@@ -822,7 +934,69 @@ impl<'m> Worker<'m> {
     }
 
     fn send(&self, m: Msg) {
+        // what the main agent says goes into the session
+        if self.task.is_none() {
+            match &m {
+                Msg::Info(s) => self.record(obj([("type", "info".into()), ("text", s.into())])),
+                Msg::Error(s) => self.record(obj([("type", "error".into()), ("text", s.into())])),
+                _ => {}
+            }
+        }
         let _ = self.tx.send(Self::tagged(self.task, m));
+    }
+
+    /// Record `ev` in the session: a subagent's under its task
+    fn record(&self, ev: Value) {
+        self.log.record(match self.task {
+            Some(task) => obj([
+                ("type", "task".into()),
+                ("call", task.into()),
+                ("event", ev),
+            ]),
+            None => ev,
+        });
+    }
+
+    /// A call starts: shown, and recorded
+    fn tool_start(
+        &self,
+        id: usize,
+        tool: Option<Tool>,
+        title: String,
+        diff: Option<Vec<DiffLine>>,
+    ) {
+        self.record(
+            obj([
+                ("type", "call".into()),
+                ("id", id.into()),
+                ("tool", tool.map(Tool::name).into()),
+                ("title", title.as_str().into()),
+            ])
+            .with("diff", diff.as_deref().map(session::diff_json)),
+        );
+        self.send(Msg::ToolStart {
+            id,
+            tool,
+            title,
+            diff,
+        });
+    }
+
+    /// A call is done: shown, and recorded with what it showed of its output
+    fn tool_done(&self, id: usize, ok: bool, summary: String, output: &str) {
+        self.record(
+            obj([
+                ("type", "done".into()),
+                ("id", id.into()),
+                ("ok", ok.into()),
+                ("summary", summary.as_str().into()),
+            ])
+            .with(
+                "output",
+                (!output.is_empty()).then(|| tools::clip(output, MAX_RECORDED_OUTPUT)),
+            ),
+        );
+        self.send(Msg::ToolDone { id, ok, summary });
     }
 
     fn info(&self, s: String) {
@@ -851,12 +1025,21 @@ impl<'m> Worker<'m> {
                 "",
             ),
         }
+        if self.task.is_none()
+            && let Input::Tools(results) = &input
+        {
+            let texts: Vec<Value> = results.iter().map(|r| r.as_str().into()).collect();
+            self.record(obj([("type", "results".into()), ("texts", texts.into())]));
+        }
         let tx = self.tx.clone();
         let task = self.task;
         let stop = self.stop.clone();
         let t0 = Instant::now();
         let mut t1 = None;
         let mut answer = String::new();
+        // the reasoning, and how long it took, for the session
+        let mut thinking = String::new();
+        let mut thought: Option<(Instant, Option<Instant>)> = None;
         let mut on_event = |ev: Event<'_>| {
             let m = match ev {
                 Event::PromptDone => {
@@ -865,9 +1048,18 @@ impl<'m> Worker<'m> {
                 }
                 Event::Thinking(t) => {
                     trace::token(tag, Stream::Thinking, t);
+                    if task.is_none() {
+                        thinking.push_str(t);
+                        thought.get_or_insert((Instant::now(), None));
+                    }
                     Msg::Thinking(t.to_string())
                 }
-                Event::ThinkingDone => Msg::ThinkingDone,
+                Event::ThinkingDone => {
+                    if let Some((_, end)) = &mut thought {
+                        *end = Some(Instant::now());
+                    }
+                    Msg::ThinkingDone
+                }
                 Event::Answer(t) => {
                     trace::token(tag, Stream::Answer, t);
                     answer.push_str(t);
@@ -918,6 +1110,31 @@ impl<'m> Worker<'m> {
                     &trace::arguments(&c.arguments),
                 );
             }
+        }
+        if self.task.is_none() {
+            let calls: Vec<Value> = stats
+                .tool_calls
+                .iter()
+                .map(|c| {
+                    let args = c
+                        .arguments
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.as_str().into()))
+                        .collect();
+                    obj([("name", c.name.as_str().into()), ("args", Value::Obj(args))])
+                })
+                .collect();
+            let thought_ms = thought
+                .map(|(a, b)| b.unwrap_or_else(Instant::now).duration_since(a).as_millis() as u64);
+            self.record(
+                obj([("type", "answer".into())])
+                    .with("thinking", (!thinking.is_empty()).then_some(thinking))
+                    .with("thought_ms", thought_ms)
+                    .with("text", (!answer.is_empty()).then_some(answer.as_str()))
+                    .with("calls", (!calls.is_empty()).then_some(calls))
+                    .with("stats", Some(summary.as_str()))
+                    .with("interrupted", Some(self.stopped())),
+            );
         }
         self.send(Msg::TurnDone {
             stats: summary,
@@ -1118,6 +1335,11 @@ impl<'m> Worker<'m> {
             return match tools::plan_request(call) {
                 Ok((overview, tasks)) => {
                     self.plan_fresh = true;
+                    self.record(obj([
+                        ("type", "plan".into()),
+                        ("overview", overview.as_str().into()),
+                        ("tasks", tasks.as_str().into()),
+                    ]));
                     self.send(Msg::Plan {
                         overview: overview.clone(),
                         tasks: tasks.clone(),
@@ -1148,17 +1370,8 @@ impl<'m> Worker<'m> {
                     &format!("result #{id} {}: error", call.name),
                     &e,
                 );
-                self.send(Msg::ToolStart {
-                    id,
-                    tool,
-                    title: describe(call),
-                    diff: None,
-                });
-                self.send(Msg::ToolDone {
-                    id,
-                    ok: false,
-                    summary: tools::clip(&e, 200),
-                });
+                self.tool_start(id, tool, describe(call), None);
+                self.tool_done(id, false, tools::clip(&e, 200), "");
                 return format!("Error: {e}");
             }
         };
@@ -1167,12 +1380,7 @@ impl<'m> Worker<'m> {
             &format!("run #{id} {}: {}", plan.tool.name(), plan.title),
             "",
         );
-        self.send(Msg::ToolStart {
-            id,
-            tool: Some(plan.tool),
-            title: plan.title.clone(),
-            diff: plan.diff.clone(),
-        });
+        self.tool_start(id, Some(plan.tool), plan.title.clone(), plan.diff.clone());
         if matches!(plan.tool.kind(), Kind::Edit | Kind::Exec) {
             let (reply, answer) = channel();
             self.send(Msg::Permission { id, reply });
@@ -1181,11 +1389,7 @@ impl<'m> Worker<'m> {
             match decision {
                 Decision::Allow => {}
                 Decision::Deny(why) => {
-                    self.send(Msg::ToolDone {
-                        id,
-                        ok: false,
-                        summary: "denied".into(),
-                    });
+                    self.tool_done(id, false, "denied".into(), "");
                     return match why {
                         Some(w) => format!("The user denied this call and said: {w}"),
                         None => "The user denied this call. Don't retry it; ask the user how to proceed if you need to.".into(),
@@ -1195,7 +1399,12 @@ impl<'m> Worker<'m> {
         }
         let tx = self.tx.clone();
         let task = self.task;
+        // what it shows, for the session
+        let mut shown = String::new();
         let out = self.env.run(plan, &mut |text| {
+            if shown.len() < MAX_RECORDED_OUTPUT {
+                shown.push_str(text);
+            }
             let m = Msg::ToolOutput {
                 id,
                 text: text.to_string(),
@@ -1211,11 +1420,7 @@ impl<'m> Worker<'m> {
             ),
             &out.text,
         );
-        self.send(Msg::ToolDone {
-            id,
-            ok: out.ok,
-            summary: out.summary,
-        });
+        self.tool_done(id, out.ok, out.summary, &shown);
         out.text
     }
 
@@ -1265,17 +1470,8 @@ impl<'m> Worker<'m> {
             Ok(r) => r,
             Err(e) => {
                 trace::event(self.trace, &format!("task #{id}: error"), &e);
-                self.send(Msg::ToolStart {
-                    id,
-                    tool: Some(Tool::Task),
-                    title: describe(call),
-                    diff: None,
-                });
-                self.send(Msg::ToolDone {
-                    id,
-                    ok: false,
-                    summary: e.clone(),
-                });
+                self.tool_start(id, Some(Tool::Task), describe(call), None);
+                self.tool_done(id, false, e.clone(), "");
                 return Err(format!("Error: {e}"));
             }
         };
@@ -1288,12 +1484,12 @@ impl<'m> Worker<'m> {
             ),
             &prompt,
         );
-        self.send(Msg::ToolStart {
+        self.tool_start(
             id,
-            tool: Some(Tool::Task),
-            title: format!("{} {description}", role.label()),
-            diff: None,
-        });
+            Some(Tool::Task),
+            format!("{} {description}", role.label()),
+            None,
+        );
         Ok(Started {
             id,
             role,
@@ -1340,6 +1536,7 @@ impl<'m> Worker<'m> {
             },
             task,
             agent,
+            log: self.log.clone(),
         }
     }
 
@@ -1487,11 +1684,7 @@ impl<'m> Worker<'m> {
             ),
             &text,
         );
-        self.send(Msg::ToolDone {
-            id: task.id,
-            ok,
-            summary,
-        });
+        self.tool_done(task.id, ok, summary, "");
         (ok, text)
     }
 
@@ -1534,6 +1727,7 @@ impl<'m> Worker<'m> {
             plan_fresh: false,
             seen: Vec::new(),
             trace: Tag::new(seed.agent),
+            log: seed.log,
         }
     }
 
@@ -1641,6 +1835,7 @@ impl Agent<'_> {
             Ok(()) => {
                 self.base.context = n;
                 self.worker.info(format!("context: {n} tokens"));
+                self.setting("context", n.into());
             }
             Err(e) => self.worker.send(Msg::Error(e.to_string())),
         }
@@ -1671,6 +1866,7 @@ impl Agent<'_> {
         }
         opts.context = n;
         self.worker.info(format!("subagents' context: {n} tokens"));
+        self.setting("sub_context", n.into());
     }
 
     /// The room left in the conversation's context: when low, the model
@@ -1739,8 +1935,21 @@ impl Agent<'_> {
         });
     }
 
-    /// A message of the user, answered with as many tool calls as it takes
-    fn request(&mut self, text: String) {
+    /// A message of the user, answered with as many tool calls as it takes;
+    /// `shown` as the user sees it
+    fn request(&mut self, text: String, shown: String) {
+        {
+            let mut log = self.worker.log.lock();
+            if !log.began() {
+                let header = self.header();
+                log.begin(header, &shown, &self.model_spec);
+            }
+            log.record(
+                obj([("type", "user".into()), ("text", text.as_str().into())])
+                    .with("shown", (shown != text).then_some(shown)),
+            );
+        }
+        self.session_shown();
         let mut text = text;
         if !self.carry.is_empty() {
             let carry = std::mem::take(&mut self.carry).join("\n\n");
@@ -1755,10 +1964,14 @@ impl Agent<'_> {
         match end {
             End::Answered(_) | End::Stopped(None) => {}
             // the results go with the next message, with the user's say
-            End::Stopped(Some(results)) => self.carry.push(format!(
-                "(I interrupted you. Results of your last tool calls:)\n{}",
-                results.join("\n\n")
-            )),
+            End::Stopped(Some(results)) => self.add_carry(
+                format!(
+                    "(I interrupted you. Results of your last tool calls:)\n{}",
+                    results.join("\n\n")
+                ),
+                None,
+                false,
+            ),
             End::Failed(e) => self
                 .worker
                 .send(Msg::Error(format!("{e}; /compact or /clear to go on"))),
@@ -1772,6 +1985,7 @@ impl Agent<'_> {
                     .into(),
             ),
         }
+        self.save_tokens();
     }
 
     /// Replace the conversation by a summary of it, given with the next
@@ -1816,6 +2030,11 @@ impl Agent<'_> {
         });
         match result {
             Ok(_) if !stopped && !summary.trim().is_empty() => {
+                self.worker.record(obj([
+                    ("type", "compact".into()),
+                    ("summary", summary.trim().into()),
+                    ("tokens", before.into()),
+                ]));
                 let plan = self.worker.plan.take();
                 self.clear();
                 let mut carry = format!(
@@ -1828,11 +2047,12 @@ impl Agent<'_> {
                     ));
                 }
                 carry.push_str("\n\n(Continue from there.)");
-                self.carry.insert(0, carry);
+                self.add_carry(carry, None, true);
                 self.worker.plan = plan;
                 self.worker.info(format!(
                     "compacted: {before} tokens of conversation replaced by a summary"
                 ));
+                self.save_tokens();
             }
             Ok(_) => self
                 .worker
@@ -1843,7 +2063,469 @@ impl Agent<'_> {
                 self.worker.send(Msg::Error(format!(
                     "could not summarize ({e}); the conversation was cleared"
                 )));
+                self.save_tokens();
             }
+        }
+    }
+}
+
+/// Asked of the model, to name a session
+const TITLE_PROMPT: &str = "You name conversations between a user and a coding assistant. Given the \
+user's first message and the assistant's answer, write a title for the conversation: a few words (8 at \
+most) saying what the user wants, like the subject of a commit message. Write only the title, on one \
+line, without quotes.";
+
+/// Tokens of the context of the chat naming a session
+const TITLE_CONTEXT: usize = 8192;
+
+/// The model's vocabulary, as sessions record it: a session's tokens read
+/// the same with any model of the same
+fn vocab_id(tok: &Tokenizer) -> String {
+    let n = tok.n_vocab();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for id in 0..n {
+        for &b in tok.token_bytes(id as _).iter().chain([0xffu8].iter()) {
+            h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    format!("{n}-{h:016x}")
+}
+
+/// A hash of a conversation's system prompt and tools
+fn system_hash(opts: &ChatOptions) -> String {
+    let mut system = opts.system.clone().unwrap_or_default();
+    for t in &opts.tools {
+        system.push('\n');
+        system.push_str(t);
+    }
+    format!("{:016x}", crate::sandbox::fnv(&system))
+}
+
+/// A title the model wrote, cleaned up: its first line, without quotes or
+/// markup
+fn clean_title(s: &str) -> String {
+    let line = s
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let line = ["Title:", "title:", "TITLE:"]
+        .iter()
+        .find_map(|p| line.strip_prefix(p))
+        .unwrap_or(line);
+    let line = line
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '*' | '#' | '`' | ' '))
+        .trim_end_matches('.');
+    session::one_line(line, 80)
+}
+
+impl Agent<'_> {
+    /// The session's first event: what its conversation is made with
+    fn header(&self) -> Value {
+        let opts = self.chat.opts();
+        obj([
+            ("type", "session".into()),
+            ("v", session::VERSION.into()),
+            ("vcode", env!("CARGO_PKG_VERSION").into()),
+            (
+                "model",
+                obj([
+                    ("spec", self.model_spec.as_str().into()),
+                    ("name", self.model_name.as_str().into()),
+                    ("vocab", self.vocab.clone().into()),
+                ]),
+            ),
+            ("backend", self.backend.as_str().into()),
+            ("context", opts.context.into()),
+            (
+                "sub_context",
+                self.worker
+                    .sub_base
+                    .as_ref()
+                    .map_or(0, |o| o.context)
+                    .into(),
+            ),
+            ("pilot", self.pilot.into()),
+            ("thinking", self.base.thinking.into()),
+            (
+                "effort",
+                format!("{:?}", self.base.effort).to_lowercase().into(),
+            ),
+            ("system", system_hash(opts).into()),
+        ])
+    }
+
+    /// A setting changed, recorded
+    fn setting(&self, key: &str, v: Value) {
+        self.worker
+            .record(obj([("type", "settings".into()), (key, v)]));
+    }
+
+    /// Reasoning before answering, or not
+    fn think(&mut self, on: bool) {
+        self.base.thinking = on;
+        let max_tokens = self.chat.opts().max_tokens;
+        self.chat.set_reply(on, max_tokens);
+        if let Some(o) = &mut self.worker.sub_base {
+            o.thinking = on;
+        }
+    }
+
+    /// Text to give the model with the next message (before the rest if
+    /// `first`), recorded; `shell` the `!` command it is the output of
+    fn add_carry(&mut self, text: String, shell: Option<ShellRun>, first: bool) {
+        let shell = shell.map(|s| {
+            obj([
+                ("cmd", s.cmd.into()),
+                ("ok", s.ok.into()),
+                ("output", tools::clip(&s.output, MAX_RECORDED_OUTPUT).into()),
+            ])
+        });
+        self.worker.record(
+            obj([("type", "carry".into()), ("text", text.as_str().into())])
+                .with("first", first.then_some(true))
+                .with("shell", shell),
+        );
+        if first {
+            self.carry.insert(0, text);
+        } else {
+            self.carry.push(text);
+        }
+    }
+
+    /// The conversation's tokens saved with the session: a turn is over
+    fn save_tokens(&self) {
+        let t = self.chat.transcript();
+        let mut log = self.worker.log.lock();
+        log.turn(t.as_ref(), self.chat.n_tokens());
+        let error = log.take_error();
+        drop(log);
+        if let Some(e) = error {
+            self.worker.send(Msg::Error(e));
+        }
+    }
+
+    /// The interface told of the session going on
+    fn session_shown(&self) {
+        let log = self.worker.log.lock();
+        let msg = Msg::Session {
+            id: log.id().map(str::to_string),
+            title: log.meta().map_or(String::new(), |m| m.title.clone()),
+            level: log.level(),
+        };
+        drop(log);
+        let _ = self.worker.tx.send(msg);
+    }
+
+    /// A new session: the one going on is closed, as saved
+    fn new_session(&mut self) {
+        self.worker.log.lock().restart();
+        self.session_shown();
+    }
+
+    /// `/session record LEVEL`: how much of the session is kept from now on
+    fn record_level(&mut self, level: Level) {
+        let t = self.chat.transcript();
+        let mut log = self.worker.log.lock();
+        let old = log.level();
+        log.set_level(level, t.as_ref());
+        let began = log.began();
+        let error = log.take_error();
+        drop(log);
+        let what = match (old == level, level, began) {
+            (true, ..) => format!("the session's level is already {}", level.name()),
+            (_, Level::None, true) => {
+                "the session isn't saved anymore: its files are deleted".into()
+            }
+            (_, Level::None, false) => "this session won't be saved".into(),
+            (_, l, true) => format!("the session is saved, at level {}", l.name()),
+            (_, l, false) => format!(
+                "the session will be saved once you send a message, at level {}",
+                l.name()
+            ),
+        };
+        self.worker.send(Msg::Info(what));
+        if let Some(e) = error {
+            self.worker.send(Msg::Error(e));
+        }
+        self.session_shown();
+    }
+
+    /// `/rename TITLE`: nothing else names the session then
+    fn rename(&mut self, title: &str) {
+        let mut log = self.worker.log.lock();
+        if !log.began() {
+            drop(log);
+            self.worker.send(Msg::Error(
+                "nothing to name yet: the session begins with your first message".into(),
+            ));
+            return;
+        }
+        log.set_title(title, Titled::User);
+        drop(log);
+        self.session_shown();
+    }
+
+    /// The session named by the model, once it answered first, unless the
+    /// user named it: a chat of its own, a few tokens
+    fn name_session(&mut self) {
+        let Some((first, answer)) = self.worker.log.lock().wants_title() else {
+            return;
+        };
+        let max_tokens = 48;
+        let opts = ChatOptions {
+            system: Some(TITLE_PROMPT.into()),
+            tools: Vec::new(),
+            context: TITLE_CONTEXT.min(self.max_context),
+            thinking: false,
+            max_tokens,
+            ..self.base.clone()
+        };
+        let remote = self.worker.remote.get();
+        let opened = open(
+            self.worker.local.as_ref(),
+            remote.as_deref(),
+            &self.worker.model,
+            opts,
+            self.worker.sampling.clone(),
+        );
+        let Ok((mut chat, _)) = opened else {
+            return;
+        };
+        chat.set_reply(false, max_tokens);
+        let prompt = format!(
+            "The user's first message:\n{}\n\nThe assistant's answer:\n{}",
+            tools::clip(&first, 3000),
+            tools::clip(&answer, 2000)
+        );
+        let mut title = String::new();
+        let stop = self.worker.stop.clone();
+        let done = chat.turn(
+            conv::Input::User(&prompt),
+            &mut |ev| {
+                if let Event::Answer(t) = ev {
+                    title.push_str(t);
+                }
+            },
+            &|| stop.load(Ordering::SeqCst),
+        );
+        trace::event(self.worker.trace, "session title", &title);
+        let title = clean_title(&title);
+        if done.is_err() || self.worker.stopped() || title.is_empty() {
+            return;
+        }
+        self.worker.log.lock().set_title(&title, Titled::Model);
+        self.session_shown();
+    }
+
+    /// Go on with the session `query` names: its transcript shown again,
+    /// its settings back (but those `given` on the command line), its
+    /// conversation processed again. The session going on is kept, as
+    /// saved.
+    fn resume(&mut self, query: &str, given: Given) {
+        let fail = |w: &Worker, e: String| w.send(Msg::Error(e));
+        let (store, cwd, headless) = {
+            let log = self.worker.log.lock();
+            (
+                log.store().clone(),
+                log.cwd().to_path_buf(),
+                log.source() == Source::Headless,
+            )
+        };
+        let saved = match store.load(&cwd, query) {
+            Ok(s) => s,
+            Err(e) => return fail(&self.worker, e),
+        };
+        let id = saved.meta.id.clone();
+        if self.worker.log.lock().id() == Some(id.as_str()) {
+            return self
+                .worker
+                .send(Msg::Info(format!("session {id} is the one going on")));
+        }
+        let Some(header) = saved.header() else {
+            return fail(&self.worker, format!("session {id}: no header"));
+        };
+        let model = header.get("model");
+        let spec = model
+            .and_then(|m| m.str("spec"))
+            .unwrap_or(&saved.meta.model)
+            .to_string();
+        match (&self.vocab, model.and_then(|m| m.str("vocab"))) {
+            (Some(a), Some(b)) if a == b => {}
+            (None, _) => {
+                return fail(
+                    &self.worker,
+                    format!(
+                        "session {id}: going on with it needs the model here, not on a vcode server (--compute local)"
+                    ),
+                );
+            }
+            _ => {
+                return fail(
+                    &self.worker,
+                    format!(
+                        "session {id} was made with {spec}, whose tokens this model doesn't read: start vcode with -m {spec} to go on with it"
+                    ),
+                );
+            }
+        }
+        let Some(tokens) = saved.tokens.as_ref() else {
+            return fail(
+                &self.worker,
+                format!(
+                    "session {id} has no tokens to go on from (its model ran on a vcode server)"
+                ),
+            );
+        };
+        let s = session::last_settings(&saved.events);
+        let pilot = match s.bool("pilot") {
+            Some(p) if !given.pilot => p,
+            _ => self.pilot,
+        };
+        if pilot && !self.subagents {
+            return fail(
+                &self.worker,
+                format!("session {id} is in pilot mode, which needs subagents (--sub-ctx > 0)"),
+            );
+        }
+        let thinking = match s.bool("thinking") {
+            Some(t) if !given.thinking => t,
+            _ => self.base.thinking,
+        };
+        let mut context = match s.usize("context") {
+            Some(c) if !given.context => c,
+            _ => self.chat.opts().context,
+        }
+        .min(self.max_context);
+        // room for the conversation, and an answer
+        let needed = tokens.len() + reserve(self.chat.opts());
+        if context < needed {
+            if needed > self.max_context {
+                return fail(
+                    &self.worker,
+                    format!(
+                        "session {id} ({} tokens) doesn't fit in the model's context",
+                        tokens.len()
+                    ),
+                );
+            }
+            context = needed.next_multiple_of(1024).min(self.max_context);
+        }
+        let sub_context = s.usize("sub_context").filter(|_| !given.sub_context);
+        if let Err(e) = self.worker.log.lock().attach(&saved) {
+            return fail(&self.worker, format!("session {id}: {e}"));
+        }
+
+        // the conversation going on set aside, this one's settings
+        let tx = self.worker.tx.clone();
+        self.clear();
+        self.carry.clear();
+        self.worker.seen.clear();
+        if pilot != self.pilot {
+            let opts = main_options(
+                &self.base,
+                &self.worker.env,
+                pilot,
+                self.subagents,
+                self.worker.shared.is_some(),
+            );
+            if let Err(e) = self.chat.reconfigure(opts) {
+                self.new_session();
+                return fail(&self.worker, format!("session {id}: {e}"));
+            }
+            self.pilot = pilot;
+            self.worker.pilot = pilot;
+        }
+        self.think(thinking);
+        if context != self.chat.opts().context {
+            if let Err(e) = self.chat.resize(context) {
+                self.new_session();
+                return fail(&self.worker, format!("session {id}: {e}"));
+            }
+            self.base.context = context;
+        }
+        if let (Some(n), Some(o)) = (sub_context, &mut self.worker.sub_base) {
+            o.context = n.min(self.max_context);
+        }
+
+        // shown again
+        let _ = tx.send(Msg::Resumed { thinking });
+        let _ = tx.send(Msg::Pilot(pilot));
+        let _ = tx.send(Msg::Resized {
+            context: self.chat.opts().context,
+            sub_context: self.worker.sub_base.as_ref().map_or(0, |o| o.context),
+        });
+        if !headless {
+            for m in session::replay(&saved.events) {
+                let _ = tx.send(m);
+            }
+        }
+        self.session_shown();
+
+        // processed again
+        let n = tokens.len();
+        let _ = tx.send(Msg::Info(format!(
+            "session {id}: processing its {n} tokens again"
+        )));
+        let t = Instant::now();
+        match self.chat.restore(tokens) {
+            Ok(()) => {
+                let _ = tx.send(Msg::Info(format!(
+                    "session {id} resumed in {:.1}s",
+                    t.elapsed().as_secs_f64()
+                )));
+            }
+            Err(e) => {
+                self.clear();
+                self.worker.send(Msg::Error(format!(
+                    "session {id}: {e}; its conversation starts over"
+                )));
+            }
+        }
+        let _ = tx.send(Msg::Context(self.chat.n_past()));
+
+        // what was to go with the next message, the plan, the calls' ids
+        self.carry = session::pending_carry(&saved.events);
+        self.worker.plan = saved
+            .events
+            .iter()
+            .rev()
+            .find(|e| e.str("type") == Some("plan"))
+            .map(|e| {
+                let s = |k| e.str(k).unwrap_or("").to_string();
+                (s("overview"), s("tasks"))
+            });
+        let last_id = saved
+            .events
+            .iter()
+            .flat_map(|e| {
+                [
+                    e.usize("id"),
+                    e.usize("call"),
+                    e.get("event").and_then(|i| i.usize("id")),
+                ]
+            })
+            .flatten()
+            .max();
+        if let Some(n) = last_id {
+            self.worker.ids.fetch_max(n + 1, Ordering::Relaxed);
+        }
+        // the system prompt is the session's, as it was then
+        if header.str("system") != Some(system_hash(self.chat.opts()).as_str()) {
+            let then = header
+                .int("t")
+                .map_or_else(|| "an earlier day".into(), |t| session::date(t as u64));
+            let now = session::date(session::now_ms());
+            self.add_carry(
+                format!(
+                    "(Note from the system: this conversation started on {then} UTC, and goes on now, \
+                     on {now} UTC. The system prompt is as it was then: the project may have changed \
+                     since, such as its files, its git branch or its instructions.)"
+                ),
+                None,
+                false,
+            );
         }
     }
 }

@@ -1,13 +1,16 @@
 //! vcode: a terminal coding agent, with a Qwen model running locally on biv.
 
 mod agent;
+mod config;
 mod conv;
+mod json;
 mod procs;
 mod prompt;
 #[cfg(feature = "collective")]
 mod remote;
 mod roles;
 mod sandbox;
+mod session;
 mod skills;
 mod tar;
 mod tools;
@@ -20,7 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::channel;
 
-use agent::{Cmd, Config, Decision, Msg};
+use agent::{Cmd, Config, Decision, Given, Msg};
 use biv::chat::ReasoningEffort;
 
 /// The models used without `-m`
@@ -40,6 +43,8 @@ fn default_model() -> String {
 
 const USAGE: &str = "\
 usage: vcode [options] [directory]
+       vcode sessions [command]     the sessions of a directory: list, rename,
+                                    delete, export, prune (--help)
        vcode collective [command]   vcode servers in a collective, as /collective
                                     does in vcode (--help)
        vcode serve [options]        a vcode server (--help)
@@ -50,13 +55,20 @@ usage: vcode [options] [directory]
   -p, --prompt <text>      do one task without the interface, printing the
                            transcript, then exit; \"/SKILL args\" uses one of
                            the project's skills
+  -c, --continue           go on with the last session of the directory
+  -r, --resume [id]        go on with a session: by its id (or the start of
+                           it) or its title; without one, pick it from a list
+      --all                with -c or -r, the sessions of -p runs too
+      --record <level>     what is kept of the session: full, tokens or none
+                           (also /session record) [default: the configuration's,
+                           else full]
   -y, --yolo               run commands and edit files without asking
   -P, --pilot              pilot mode: the agent only plans and directs
                            subagents (explore, implement, verify, review,
                            formalize, document), keeping the overall view
       --no-think           answer without reasoning first (faster)
       --effort <level>     reasoning effort: low, medium, high, xhigh [default: medium]
-  -c, --ctx <n>            context size in tokens, e.g. 262144 or 256k; /context
+      --ctx <n>            context size in tokens, e.g. 262144 or 256k; /context
                            changes it while running [default: 256k]
       --sub-ctx <n>        context size of the subagents the agent gives tasks
                            to, 0 for no subagents [default: 128k]
@@ -106,7 +118,26 @@ The directory, the current one by default, is where the agent works. Its
 AGENTS.md (or VCODE.md, CLAUDE.md) goes into the system prompt, with its
 skills: the SKILL.md of each directory in .agents/skills, .vcode/skills or
 .claude/skills. Only the directory's skills are used, not those of the user's
-home directory.";
+home directory.
+
+Sessions are kept in ~/.local/share/vcode/sessions ($XDG_DATA_HOME), and the
+configuration in ~/.config/vcode/config ($XDG_CONFIG_HOME): see
+docs/sessions.md.";
+
+const SESSIONS_USAGE: &str = "\
+usage: vcode sessions [command] [directory]
+
+  list [--all]                 the sessions of the directory (the current one),
+                               the last updated first; those of -p runs too
+                               with --all
+  rename ID TITLE              name a session
+  delete ID                    delete a session
+  export ID [-o FILE]          the events of a session, as JSON lines
+  prune [--older-than 30d] [--all-dirs]
+                               delete the sessions not updated since (days d,
+                               weeks w, hours h), of the directory or of all
+
+A session is named by its id, the start of its id, or its title.";
 
 /// Where the model runs
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +158,14 @@ struct Args {
     trace: Option<PathBuf>,
     sandbox: Option<sandbox::Spec>,
     pull: bool,
+    /// -c
+    continue_last: bool,
+    /// -r, with its id if given
+    resume: Option<Option<String>>,
+    /// -c and -r take the sessions of -p runs too
+    all: bool,
+    /// --record
+    record: Option<session::Level>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -151,6 +190,10 @@ fn parse_args() -> Result<Args, String> {
             remote: conv::Servers::default(),
             local: true,
             skills: Arc::default(),
+            record: session::Level::Full,
+            resume: None,
+            headless: false,
+            given: Given::default(),
         },
         compute: Compute::Auto,
         prompt: None,
@@ -161,8 +204,12 @@ fn parse_args() -> Result<Args, String> {
         trace: None,
         sandbox: None,
         pull: false,
+        continue_last: false,
+        resume: None,
+        all: false,
+        record: None,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = std::env::args().skip(1).peekable();
     while let Some(flag) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("{flag} needs a value"));
         fn num<T: std::str::FromStr>(flag: &str, v: String) -> Result<T, String> {
@@ -175,16 +222,42 @@ fn parse_args() -> Result<Args, String> {
         match flag.as_str() {
             "-m" | "--model" => a.cfg.model = val()?,
             "-p" | "--prompt" => a.prompt = Some(val()?),
+            "-c" | "--continue" => a.continue_last = true,
+            "-r" | "--resume" => {
+                // an id, unless what follows is an option or the directory
+                let id = it.next_if(|v| !v.starts_with('-') && !std::path::Path::new(v).is_dir());
+                a.resume = Some(id);
+            }
+            "--all" => a.all = true,
+            "--record" => {
+                let v = val()?;
+                a.record = Some(
+                    session::Level::parse(&v)
+                        .ok_or_else(|| format!("--record: full, tokens or none, not '{v}'"))?,
+                );
+            }
             "-y" | "--yolo" => a.yolo = true,
-            "-P" | "--pilot" => a.cfg.pilot = true,
-            "--no-think" => a.cfg.thinking = false,
+            "-P" | "--pilot" => {
+                a.cfg.pilot = true;
+                a.cfg.given.pilot = true;
+            }
+            "--no-think" => {
+                a.cfg.thinking = false;
+                a.cfg.given.thinking = true;
+            }
             "--effort" => {
                 let v = val()?;
                 a.cfg.effort = ReasoningEffort::parse(&v)
                     .ok_or_else(|| format!("--effort: unknown level '{v}'"))?
             }
-            "-c" | "--ctx" => a.cfg.context = tokens(&flag, val()?)?,
-            "--sub-ctx" => a.cfg.sub_context = tokens(&flag, val()?)?,
+            "--ctx" => {
+                a.cfg.context = tokens(&flag, val()?)?;
+                a.cfg.given.context = true;
+            }
+            "--sub-ctx" => {
+                a.cfg.sub_context = tokens(&flag, val()?)?;
+                a.cfg.given.sub_context = true;
+            }
             "--parallel" => {
                 a.cfg.parallel = num(&flag, val()?)?;
                 if a.cfg.parallel == 0 {
@@ -225,21 +298,201 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     a.cfg.model_given = !a.cfg.model.is_empty();
-    if a.cfg.model.is_empty() {
-        a.cfg.model = default_model();
-    }
     if a.pull && (a.sandbox.is_none() || a.prompt.is_none()) {
         return Err("--pull goes with --sandbox and -p".into());
     }
+    if a.continue_last && a.resume.is_some() {
+        return Err("-c goes on with the last session, -r with another: one of them".into());
+    }
+    a.cfg.headless = a.prompt.is_some();
     Ok(a)
+}
+
+/// The configuration file's settings, and those of the session to go on
+/// with (-c, -r): its model, unless -m names one. Without an id, -r picks
+/// it in the interface.
+fn settle(a: &mut Args) -> Result<(), String> {
+    let (settings, warnings) = config::load()?;
+    for w in warnings {
+        eprintln!("vcode: {w}");
+    }
+    a.cfg.record = a.record.or(settings.record).unwrap_or(session::Level::Full);
+    let store = session::Store::default();
+    let all = a.all || a.cfg.headless;
+    let meta = match (&a.resume, a.continue_last) {
+        (Some(Some(id)), _) => Some(store.find(&a.cfg.cwd, id)?),
+        (Some(None), _) if a.cfg.headless => {
+            return Err("-r with -p needs the session's id (vcode sessions list)".into());
+        }
+        (_, true) => Some(store.last(&a.cfg.cwd, all).ok_or_else(|| {
+            format!(
+                "no session to go on with in {}{}",
+                a.cfg.cwd.display(),
+                if all {
+                    ""
+                } else {
+                    " (--all for those of -p runs)"
+                }
+            )
+        })?),
+        _ => None,
+    };
+    if let Some(m) = meta {
+        if !a.cfg.model_given && !m.model.is_empty() {
+            a.cfg.model = m.model.clone();
+        }
+        a.cfg.resume = Some(m.id);
+    }
+    if a.cfg.model.is_empty() {
+        a.cfg.model = default_model();
+    }
+    Ok(())
+}
+
+/// `vcode sessions ...`
+fn sessions(argv: &[String]) -> Result<(), String> {
+    let mut words = Vec::new();
+    let mut all = false;
+    let mut all_dirs = false;
+    let mut out: Option<PathBuf> = None;
+    let mut older = 30 * 86_400_000u64;
+    let mut it = argv.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-h" | "--help" | "help" => {
+                println!("{SESSIONS_USAGE}");
+                return Ok(());
+            }
+            "--all" => all = true,
+            "--all-dirs" => all_dirs = true,
+            "-o" => out = Some(it.next().ok_or("-o needs a file")?.into()),
+            "--older-than" => {
+                let v = it.next().ok_or("--older-than needs a duration, e.g. 30d")?;
+                older = duration_ms(v)
+                    .ok_or_else(|| format!("--older-than: '{v}': e.g. 30d, 2w, 12h"))?;
+            }
+            f if f.starts_with('-') => {
+                return Err(format!("unknown option {f}\n\n{SESSIONS_USAGE}"));
+            }
+            w => words.push(w.to_string()),
+        }
+    }
+    // a last word that is a directory is the one whose sessions these are
+    let mut cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let n_args = match words.first().map(String::as_str) {
+        Some("rename") => 3,
+        Some("delete" | "export") => 2,
+        _ => 1,
+    };
+    if words.len() > n_args
+        && let Some(dir) = words.last()
+    {
+        cwd = PathBuf::from(dir)
+            .canonicalize()
+            .map_err(|e| format!("{dir}: {e}"))?;
+        words.pop();
+    }
+    let store = session::Store::default();
+    let now = session::now_ms();
+    let need = |i: usize, what: &str| {
+        words
+            .get(i)
+            .cloned()
+            .ok_or_else(|| format!("{} needs {what}\n\n{SESSIONS_USAGE}", words[0]))
+    };
+    match words.first().map(String::as_str).unwrap_or("list") {
+        "list" | "ls" => {
+            let list = store.list(&cwd, all);
+            if list.is_empty() {
+                let others = if all { 0 } else { store.list(&cwd, true).len() };
+                match others {
+                    0 => println!("no sessions in {}", cwd.display()),
+                    n => println!(
+                        "no sessions in {}, but {n} of -p runs: vcode sessions list --all",
+                        cwd.display()
+                    ),
+                }
+            }
+            for m in list {
+                println!(
+                    "{}  {:>9}  {:>3} msg  {:>6} tok  {}{}",
+                    m.id,
+                    session::ago(m.updated, now),
+                    m.turns,
+                    m.tokens,
+                    m.title,
+                    if m.source == session::Source::Headless {
+                        "  (-p)"
+                    } else {
+                        ""
+                    },
+                );
+            }
+        }
+        "rename" => {
+            let m = store.rename(&cwd, &need(1, "an id")?, &need(2, "a title")?)?;
+            println!("{}  {}", m.id, m.title);
+        }
+        "delete" | "rm" => {
+            let m = store.delete(&cwd, &need(1, "an id")?)?;
+            println!("deleted {}  {}", m.id, m.title);
+        }
+        "export" => {
+            let (_, text) = store.export(&cwd, &need(1, "an id")?)?;
+            match out {
+                Some(path) => {
+                    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?
+                }
+                None => print!("{text}"),
+            }
+        }
+        "prune" => {
+            let deleted = store.prune(
+                (!all_dirs).then_some(cwd.as_path()),
+                now.saturating_sub(older),
+            );
+            for m in &deleted {
+                println!("deleted {}  {}  ({})", m.id, m.title, m.cwd);
+            }
+            println!(
+                "{} session{} deleted",
+                deleted.len(),
+                if deleted.len() == 1 { "" } else { "s" }
+            );
+        }
+        w => return Err(format!("unknown command '{w}'\n\n{SESSIONS_USAGE}")),
+    }
+    Ok(())
+}
+
+/// Milliseconds of `30d`, `2w`, `12h`
+fn duration_ms(s: &str) -> Option<u64> {
+    let (n, unit) = s.split_at(s.len().checked_sub(1)?);
+    let n: u64 = n.parse().ok()?;
+    let h = match unit {
+        "h" => 1,
+        "d" => 24,
+        "w" => 24 * 7,
+        _ => return None,
+    };
+    n.checked_mul(h * 3_600_000)
 }
 
 /// `vcode collective` and `vcode serve`
 fn subcommand() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let Some(sub @ ("collective" | "serve")) = argv.first().map(String::as_str) else {
+    let Some(sub @ ("collective" | "serve" | "sessions")) = argv.first().map(String::as_str) else {
         return;
     };
+    if sub == "sessions" {
+        match sessions(&argv[1..]) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1)
+            }
+        }
+    }
     #[cfg(feature = "collective")]
     let result = match sub {
         "collective" => remote::cli::collective(&argv[1..]).map(|out| {
@@ -358,6 +611,10 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if let Err(e) = settle(&mut args) {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    }
     if let Some(path) = &args.trace
         && let Err(e) = trace::start(path)
     {
@@ -396,6 +653,7 @@ fn main() {
     agent::spawn(args.cfg.clone(), cmd_rx, msg_tx.clone(), stop.clone());
 
     if let Some(mut prompt) = args.prompt {
+        let shown = prompt.clone();
         if let Some((skill, rest)) = skills::typed(&args.cfg.skills, &prompt) {
             prompt = match skills::message(&args.cfg.cwd, skill, rest) {
                 Ok(m) => m,
@@ -405,7 +663,7 @@ fn main() {
                 }
             };
         }
-        let status = headless(&prompt, yolo, cmd_tx, msg_rx);
+        let status = headless(&prompt, &shown, yolo, cmd_tx, msg_rx);
         // what commands left running in the background
         procs.kill_all();
         if let Some(s) = &sandbox
@@ -432,6 +690,7 @@ fn main() {
         sandbox: sandbox.clone(),
         collective,
         skills: args.cfg.skills.clone(),
+        pick_session: (args.resume == Some(None)).then_some(args.all),
     };
     let result = ui::run(opts, cmd_tx, msg_tx, msg_rx, stop);
     // the commands running, and those left in the background
@@ -473,6 +732,7 @@ fn close(sandbox: Option<&sandbox::Sandbox>) {
 /// One task, its transcript on stdout: for scripts and tests
 fn headless(
     prompt: &str,
+    shown: &str,
     yolo: bool,
     cmd: std::sync::mpsc::Sender<Cmd>,
     msgs: std::sync::mpsc::Receiver<Msg>,
@@ -484,6 +744,7 @@ fn headless(
     let mut tasks = std::collections::HashSet::new();
     let mut sent = false;
     let mut status = 0;
+    let mut session = None;
     let mut mid_line = false;
     let nl = |out: &mut std::io::Stdout, mid: &mut bool| {
         if std::mem::take(mid) {
@@ -522,9 +783,16 @@ fn headless(
             }
             Msg::Idle if !sent => {
                 sent = true;
-                let _ = cmd.send(Cmd::Send(prompt.into()));
+                let _ = cmd.send(Cmd::Send {
+                    text: prompt.into(),
+                    shown: shown.into(),
+                });
             }
             Msg::Idle => break,
+            // nothing to go on with when nothing is saved
+            Msg::Session { id, level, .. } => {
+                session = id.filter(|_| level != session::Level::None)
+            }
             Msg::Thinking(t) => {
                 let _ = write!(out, "\x1b[2m{t}\x1b[0m");
                 mid_line = !t.ends_with('\n');
@@ -601,5 +869,8 @@ fn headless(
         let _ = out.flush();
     }
     let _ = writeln!(out);
+    if let Some(id) = session {
+        eprintln!("[session {id}: vcode -c -p \"...\" goes on with it]");
+    }
     status
 }

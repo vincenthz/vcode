@@ -12,6 +12,8 @@ cargo build --release
 ./target/release/vcode -m hf.co/unsloth/Qwen3.8-27B-GGUF:Q4_1
 ./target/release/vcode -y -p "the tests fail, fix them"   # one task, no interface
 ./target/release/vcode --pilot         # the agent plans and directs subagents
+./target/release/vcode -c              # go on with the last session here
+./target/release/vcode -r              # or pick one
 ```
 
 Models come from the Hugging Face cache, named as biv names them. Without `-m`,
@@ -291,6 +293,52 @@ with room that would answer fastest. A server lost in the middle of a task
 fails it. vcode built without the `collective` feature (`cargo build
 --no-default-features`) has none of this.
 
+## Sessions
+
+Each conversation is saved as you go, per directory, in
+`~/.local/share/vcode/sessions` (`$XDG_DATA_HOME`): its events (what was said,
+the calls and their results, the plan, compactions) as JSON lines, and the
+model's tokens. `-c` (`--continue`) goes on with the directory's last session,
+`-r` (`--resume`) with one picked from a list (↑/↓, enter, `d` deletes, `a`
+adds those of `-p` runs), and `-r ID` with one named by its id, the start of
+it, or its title; `/resume` does the same while running. The transcript is
+shown again and its tokens are processed again: about 3 s for a 2k-token
+session with the 35B-A3B, a few minutes for a long one. The model's state
+(its KV cache) isn't saved yet, so going on with a long session isn't
+instant. A session is resumed with its model (unless `-m` names another one
+with the same vocabulary), its context size and its reasoning setting, and is
+open in one vcode at a time.
+
+A session is named by its first message, then by the model in the
+background after the first answer; `/rename TITLE` names it and wins.
+`/session` says what it is and where it is saved. What is saved is the level:
+`full` (by default), `tokens` (the same for now: the model's state will be
+`full`'s), or `none`. `--record LEVEL` sets it, `/session record LEVEL`
+changes it while running (`none` deletes what was saved, and back from
+`none` saves the conversation as it is), and so does the configuration file,
+`~/.config/vcode/config` (`$XDG_CONFIG_HOME`):
+
+```ini
+[sessions]
+record = tokens
+```
+
+A `-p` run is saved too, apart from the interface's sessions: `-c` and
+`-r` take them with `--all` (and `-p` with `-c` or `-r ID` takes them
+always), and it says its id at the end.
+
+```sh
+vcode sessions                            # the directory's, the last updated first
+vcode sessions list --all                 # with those of -p runs
+vcode sessions rename 20261210 "the parser"
+vcode sessions export 20261210 -o s.jsonl
+vcode sessions delete 20261210
+vcode sessions prune --older-than 30d --all-dirs
+```
+
+Sessions on a vcode server (`--compute`) can't be resumed yet. See
+[docs/sessions.md](docs/sessions.md) for the design and what comes next.
+
 ## Interface
 
 - enter sends; shift+enter, alt+enter, ctrl+j, or `\` then enter, start a new line
@@ -322,12 +370,12 @@ fails it. vcode built without the `collective` feature (`cargo build
   kitty, WezTerm, Ghostty, foot: this also works over ssh; in tmux, `set -g
   allow-passthrough on`), else through `osascript` or `notify-send`
 
-Commands: `/clear`, `/ps`, `/collective`, `/compact` (replace the conversation with the model's
+Commands: `/clear` (a new session), `/resume`, `/session`, `/rename`, `/ps`, `/collective`, `/compact` (replace the conversation with the model's
 summary of it, which also happens by itself at 80% of the context), `/pilot`,
 `/think`, `/nothink`, `/mode`, `/context`, `/bell`, `/notify`, `/sandbox`, `/skills`, `/help`, `/quit`,
 and `/NAME` for each of the project's skills.
 
-The context is 256k tokens by default (`-c`), at most the model's; a session
+The context is 256k tokens by default (`--ctx`), at most the model's; a session
 allocates its whole KV cache up front, about 6.5 GB with the 35B-A3B at 256k.
 `/context` shows its use, and `/context 64k` changes its size while running:
 the conversation goes on in a new session, its tokens processed again (it must
@@ -338,13 +386,16 @@ tasks that start from then on. Sizes are tokens, or with `k` or `m`.
 
 | file | role |
 |---|---|
-| `src/main.rs` | options, the headless mode (`-p`) |
+| `src/main.rs` | options, the headless mode (`-p`), `vcode sessions` |
 | `src/agent.rs` | the agent thread: owns the model and the chats (main, subagents), the batch scheduler, runs the tool loops and the subagents' threads, compaction |
 | `src/roles.rs` | the kinds of subagents: instructions, tools |
 | `src/tools.rs` | tool definitions (as the chat template's `tojson` writes them), planning (argument checks, diffs) and running |
 | `src/procs.rs` | the shell commands running, listed and killed from the interface |
 | `src/sandbox.rs` | sandboxes: ssh hosts and vemu VMs, the tools' operations there, copying both ways |
 | `src/tar.rs` | the tar archives the copies go in, and `cksum`'s CRC |
+| `src/session.rs` | sessions: their events and tokens written as they come, `meta.json`, the lock, listed, found, replayed |
+| `src/json.rs` | a small JSON reader and writer, for the sessions' files |
+| `src/config.rs` | the configuration file (INI) |
 | `src/conv.rs` | conversations with the model, here (a chat on the engine) or on a server, and the saved system prompts |
 | `src/remote/` | vcode servers: the protocol (`wire`), a server's side (`server`, `serve`, `models`: what it has) and a client's (`client`, `pool`: the servers and where a conversation goes), the collective's files and commands (`member`, `cli`, and `setup`: `/collective` in the interface) |
 | `src/prompt.rs` | the system prompts: agent, pilot, subagents |

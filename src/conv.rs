@@ -21,6 +21,7 @@ use biv::chat::{Chat, ChatOptions, Event, Prefix, TurnStats};
 use biv::engine::Engine;
 use biv::sampler::{Sampler, SamplerConfig};
 use biv::tokenizer::Tokenizer;
+use biv::transcript::Transcript;
 
 /// What is given to the model
 #[derive(Clone, Copy)]
@@ -117,6 +118,20 @@ pub trait Conversation {
     /// Another system prompt and tools (`opts`), in a new conversation; the
     /// old one, cleared, when that fails
     fn reconfigure(&mut self, opts: ChatOptions) -> Result<Opened, Error>;
+
+    /// The conversation as the model's tokens, to [`Conversation::restore`]
+    /// it later: None when they are on a server
+    fn transcript(&self) -> Option<Transcript> {
+        None
+    }
+
+    /// Replace the conversation with `transcript`'s, its tokens processed
+    /// again: unchanged when that fails
+    fn restore(&mut self, _transcript: &Transcript) -> Result<(), Error> {
+        Err(Error::Other(
+            "a conversation on a vcode server can't be restored yet".into(),
+        ))
+    }
 }
 
 /// The system prompts processed, by system prompt and tools
@@ -292,6 +307,14 @@ impl Conversation for LocalChat<'_> {
                 Err(e)
             }
         }
+    }
+
+    fn transcript(&self) -> Option<Transcript> {
+        Some(self.chat.transcript())
+    }
+
+    fn restore(&mut self, transcript: &Transcript) -> Result<(), Error> {
+        Ok(self.chat.restore_transcript(transcript)?)
     }
 }
 

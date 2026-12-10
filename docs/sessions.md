@@ -1,6 +1,8 @@
 # Sessions
 
-*Design, not implemented yet.*
+*Design. Stage 1 (events and tokens) is implemented: see
+[Stage 1, as built](#stage-1-as-built) for where it differs from what
+follows.*
 
 A session is a conversation kept on disk: vcode can go on with it after
 quitting (`--continue`, `--resume`), go back to an earlier message and take
@@ -58,7 +60,7 @@ How much is kept is the recording level:
 | `tokens` | events, tokens | the tokens processed again: minutes | the files at once, the conversation processed again up to there |
 | `none` | nothing | | |
 
-It is set in the configuration (`record = "full"`), for one launch with
+It is set in the configuration (`record = full`), for one launch with
 `--record full|tokens|none`, and while running for the current session with
 `/session record LEVEL`:
 
@@ -103,8 +105,8 @@ is a `tokens` session from then on: there is a single fallback.
   another directory. `<dir>` is its last component, for reading; `<hash>`
   tells apart two of the same name.
 - **A session's id** sorts by time, newest last: `20261210-143012-k3f9`
-  (local time, then random). Commands take any unique prefix of it, or its
-  title.
+  (UTC, then random: ids don't go backwards when the clock changes zone).
+  Commands take any unique prefix of it, or its title.
 - **Nothing is written** before the first message: starting vcode and
   quitting leaves no empty session.
 - **A segment** is a run of the conversation from its system prompt: a session
@@ -443,6 +445,43 @@ the one before is kept.
 4. **Another model**: biv's conversation from messages, sessions rebuilt from
    their events.
 5. **Servers**: the state kept on the server, `Resume`, protocol 3.
+
+### Stage 1, as built
+
+- **Levels**: `full` is accepted, and saves what `tokens` does until stage
+  2. `/session` says so.
+- **Resuming** processes the tokens of `tokens.bivt` again (biv's
+  `Chat::restore_transcript`): 2k tokens in 2.5 s on the 35B-A3B. The
+  vocabulary is checked first (`model.vocab`: its size and a hash of its
+  tokens' bytes), and a session can go on with another model that has the
+  same; otherwise it is refused, until stage 4. A session whose system prompt
+  changed (another vcode, other skills) goes on with its own, and the model
+  is told with the next message. Remote conversations (`--compute` on a
+  server) are saved but refused at resume, until stage 5.
+- **The header** has `model: {spec, name, vocab}` rather than a file and a
+  fingerprint, and no `parent` (no forks yet).
+- **Calls** are two events: `call` (`id`, `tool`, `title`, `diff`) when it
+  starts and `done` (`id`, `ok`, `summary`, `output`: what the transcript
+  shows, 64 KB at most) when it ends; then `results` (`texts`: what the
+  model got, after every call of the turn). A diff is `[["s"|"r"|"a", line,
+  text], …]` (same, removed, added), `["g"]` for a gap.
+- **Other events**: `answer` has `thinking`, `thought_ms`, `text`, `calls`
+  (`name`, `args`), `stats`, `interrupted`; `user` has `shown` when the
+  transcript showed something else (a skill's `/NAME args`); `carry` has
+  `shell` (`cmd`, `ok`, `output`) for a `!` command, and `first` for a
+  compaction's summary; `plan` is the pilot's plan as `update_plan` made it;
+  `info` and `error` are the main agent's notes in the transcript. No
+  `snapshot` or `checkpoint` yet.
+- **A crash**: the events after the last `turn` are replayed as they are,
+  not marked as lost.
+- **The picker** is in the interface's bottom panel: ↑/↓, enter, `d` twice
+  to delete, `a` for the `-p` runs' sessions (shown by themselves when
+  there are no others), esc. No renaming from it, no time estimate.
+- **Locking**: the session's `lock` file, `flock`ed while a vcode has it
+  open; it is tried for 300 ms, since a process being started holds a copy
+  of it for a moment.
+- **Titles**: the model's is written on a small chat (8k tokens) after the
+  first answer, while vcode waits for the next message; not for `-p` runs.
 
 ## Prior art
 

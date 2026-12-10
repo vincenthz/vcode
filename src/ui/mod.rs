@@ -30,18 +30,28 @@ use ratatui::{DefaultTerminal, Frame};
 
 use themes::Theme;
 
-use crate::agent::{Cmd, Decision, Msg};
+use crate::agent::{Cmd, Decision, Msg, ShellRun};
 use crate::conv::Collective;
 use crate::procs::{Info, Procs};
 use crate::sandbox::Sandbox;
+use crate::session::{self, Level, Meta, Store};
 use crate::skills::{self, Skill};
 use crate::tools::{DiffLine, Kind, Tool, clip};
 use input::Input;
 use text::{markdown, width, wrap, wrap_plain};
 
-const COMMANDS: [(&str, &str); 18] = [
+const COMMANDS: [(&str, &str); 21] = [
     ("/help", "keys and commands"),
     ("/clear", "start a new conversation"),
+    (
+        "/resume",
+        "go on with a saved session of this directory: picked from a list, or /resume ID",
+    ),
+    (
+        "/session",
+        "this session: its id, title and what is saved of it; /session record full|tokens|none changes that",
+    ),
+    ("/rename", "name this session: /rename TITLE"),
     (
         "/compact",
         "replace the conversation by a summary, to free context",
@@ -109,6 +119,8 @@ const DIFF_LINES: usize = 40;
 const MAX_TOOL_OUTPUT: usize = 256 * 1024;
 /// Shell commands shown at once in their list
 const PS_ROWS: usize = 8;
+/// Sessions shown at once in their list
+const PICK_ROWS: usize = 10;
 /// A turn at least this long rings the bell when it ends
 const BELL_AFTER: Duration = Duration::from_secs(10);
 
@@ -232,6 +244,20 @@ pub struct Options {
     pub collective: Option<Arc<dyn Collective>>,
     /// the workspace's skills, each a command
     pub skills: Arc<[Skill]>,
+    /// pick a session to go on with, once the model is loaded: among those
+    /// of `-p` runs too if true
+    pub pick_session: Option<bool>,
+}
+
+/// The list of the sessions to go on with
+struct Picker {
+    list: Vec<Meta>,
+    /// the one selected
+    at: usize,
+    /// those of `-p` runs too
+    all: bool,
+    /// `d` was pressed once on the one selected
+    deleting: bool,
 }
 
 struct App {
@@ -259,6 +285,15 @@ struct App {
     /// the list of the shell commands is open, at the one selected (its id,
     /// 0 for the first)
     ps: Option<usize>,
+    /// the list of the sessions, open
+    picker: Option<Picker>,
+    /// open it once the model is loaded, with the sessions of `-p` runs if
+    /// true
+    pick_session: Option<bool>,
+    /// where the sessions are
+    store: Store,
+    /// the session going on: its id once it has one, its title, its level
+    session: (Option<String>, String, Level),
 
     phase: Phase,
     busy_since: Option<Instant>,
@@ -384,6 +419,10 @@ impl App {
             told_waiting: Vec::new(),
             procs: opts.procs,
             ps: None,
+            picker: None,
+            pick_session: opts.pick_session,
+            store: Store::default(),
+            session: (None, String::new(), Level::Full),
             phase: Phase::Loading,
             busy_since: None,
             status: "starting".into(),
@@ -687,6 +726,29 @@ impl App {
                 self.progress = None;
                 self.touch(0);
             }
+            Msg::User(s) => {
+                self.push(Entry::User(s));
+            }
+            Msg::Thought { text, secs } => {
+                self.push(Entry::Thinking {
+                    text,
+                    done: Some(secs),
+                    start: Instant::now(),
+                });
+            }
+            Msg::ShellRan { cmd, ok, output } => {
+                self.push(Entry::Shell {
+                    cmd,
+                    output: Some((ok, output)),
+                });
+            }
+            Msg::Resumed { thinking } => {
+                self.reset_transcript();
+                self.thinking = thinking;
+            }
+            Msg::Session { id, title, level } => {
+                self.session = (id, title, level);
+            }
             Msg::Permission { id, reply } => {
                 let mode = self.mode;
                 let Some((i, tool)) = self.tool(id) else {
@@ -742,6 +804,9 @@ impl App {
             Msg::Idle => {
                 self.phase = Phase::Idle;
                 self.tell_waiting();
+                if let Some(all) = self.pick_session.take() {
+                    self.open_picker(all);
+                }
                 // a long turn ended, not interrupted, with nothing more to do
                 let took = self.busy_since.take().map(|t| t.elapsed());
                 let long = took.is_some_and(|t| t >= BELL_AFTER);
@@ -795,7 +860,14 @@ impl App {
                         "(I ran a shell command, `{cmd}`; its output:)\n```\n{}\n```",
                         clip(&output, 8000)
                     );
-                    let _ = self.cmd.send(Cmd::Context(context));
+                    let _ = self.cmd.send(Cmd::Context {
+                        text: context,
+                        shell: Some(ShellRun {
+                            cmd: cmd.clone(),
+                            ok,
+                            output: output.clone(),
+                        }),
+                    });
                     *out = Some((ok, output));
                     self.touch(entry);
                 }
@@ -962,6 +1034,11 @@ impl App {
             return;
         }
 
+        if self.picker.is_some() {
+            self.picker_key(k);
+            return;
+        }
+
         match k.code {
             KeyCode::Char('p') if ctrl => self.ps = Some(0),
             KeyCode::Char('c') if ctrl => {
@@ -1116,10 +1193,190 @@ impl App {
 
     /// A message to the model, shown as `shown`
     fn send(&mut self, shown: String, text: String) {
-        self.push(Entry::User(shown));
+        self.push(Entry::User(shown.clone()));
         self.phase = Phase::Prompt;
         self.busy_since = Some(Instant::now());
-        let _ = self.cmd.send(Cmd::Send(text));
+        let _ = self.cmd.send(Cmd::Send { text, shown });
+    }
+
+    /// The transcript emptied, for a new conversation
+    fn reset_transcript(&mut self) {
+        self.entries.truncate(1);
+        self.cache.truncate(1);
+        self.order.retain(|&i| i == 0);
+        self.sel = None;
+        self.tools.clear();
+        self.scroll = 0;
+        self.progress = None;
+    }
+
+    /// Go on with the session `id`: the agent sends its transcript
+    fn resume(&mut self, id: String) {
+        self.picker = None;
+        self.phase = Phase::Prompt;
+        self.busy_since = Some(Instant::now());
+        let _ = self.cmd.send(Cmd::Resume(id));
+    }
+
+    /// The list of the sessions of the directory, opened: those of `-p` runs
+    /// too if `all`
+    fn open_picker(&mut self, all: bool) {
+        let mut list = self.store.list(&self.cwd, all);
+        let mut all = all;
+        if list.is_empty() && !all {
+            // those of -p runs, if they are all there is
+            list = self.store.list(&self.cwd, true);
+            all = true;
+            if list.is_empty() {
+                self.notify("no saved sessions in this directory");
+                return;
+            }
+        }
+        self.picker = Some(Picker {
+            list,
+            at: 0,
+            all,
+            deleting: false,
+        });
+    }
+
+    /// The keys of the list of the sessions
+    fn picker_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(p) = &mut self.picker else {
+            return;
+        };
+        let deleting = std::mem::take(&mut p.deleting);
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.picker = None,
+            KeyCode::Char('c') if ctrl => self.picker = None,
+            KeyCode::Up => p.at = p.at.saturating_sub(1),
+            KeyCode::Down => p.at = (p.at + 1).min(p.list.len().saturating_sub(1)),
+            KeyCode::PageUp => p.at = p.at.saturating_sub(PICK_ROWS),
+            KeyCode::PageDown => p.at = (p.at + PICK_ROWS).min(p.list.len().saturating_sub(1)),
+            KeyCode::Char('a') => {
+                let all = !p.all;
+                self.picker = None;
+                self.open_picker(all);
+            }
+            KeyCode::Enter => {
+                let Some(m) = p.list.get(p.at) else {
+                    return;
+                };
+                if self.session.0.as_deref() == Some(m.id.as_str()) {
+                    self.notify("this is the session going on");
+                } else if self.phase != Phase::Idle {
+                    self.notify("wait for the answer, or esc to interrupt it");
+                } else {
+                    let id = m.id.clone();
+                    self.resume(id);
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Delete => {
+                let Some(m) = p.list.get(p.at) else {
+                    return;
+                };
+                if self.session.0.as_deref() == Some(m.id.as_str()) {
+                    self.notify("this is the session going on: /clear first");
+                } else if !deleting {
+                    p.deleting = true;
+                    self.notify("press d again to delete this session");
+                } else {
+                    let id = m.id.clone();
+                    match self.store.delete(&self.cwd, &id) {
+                        Ok(m) => {
+                            p.list.retain(|x| x.id != m.id);
+                            p.at = p.at.min(p.list.len().saturating_sub(1));
+                            self.notify(format!("deleted {}", clip(&m.title, 50)));
+                        }
+                        Err(e) => self.notify(e),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn draw_picker(&self, f: &mut Frame, area: Rect) {
+        let Some(p) = &self.picker else {
+            return;
+        };
+        let block = Block::bordered()
+            .padding(ratatui::widgets::Padding::horizontal(1))
+            .border_style(themed!(self, Cyan))
+            .title(Span::styled(
+                format!(
+                    " Sessions of this directory{} ({}) ",
+                    if p.all { ", -p runs too" } else { "" },
+                    p.list.len()
+                ),
+                themed!(self, CyanBold),
+            ));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let w = inner.width as usize;
+        let key = |k: &str| Span::styled(k.to_string(), themed!(self, CyanBold));
+        let now = session::now_ms();
+        let mut lines = Vec::new();
+        if p.list.is_empty() {
+            lines.push(Line::styled("none", DIM));
+        }
+        let first = p.at.saturating_sub(PICK_ROWS - 1);
+        for (i, m) in p.list.iter().enumerate().skip(first).take(PICK_ROWS) {
+            let selected = i == p.at;
+            let head = format!(
+                "{} {:>9} ",
+                if selected { "›" } else { " " },
+                session::ago(m.updated, now)
+            );
+            let mut tail = format!(" {} msg · {} tok", m.turns, kilo(m.tokens));
+            if m.source == session::Source::Headless {
+                tail.push_str(" · -p");
+            }
+            if self.session.0.as_deref() == Some(m.id.as_str()) {
+                tail.push_str(" · this one");
+            }
+            let room = w.saturating_sub(width(&head) + width(&tail));
+            let title = clip(&m.title, room);
+            let pad = w.saturating_sub(width(&head) + width(&title) + width(&tail));
+            lines.push(Line::from(vec![
+                Span::styled(
+                    head,
+                    if selected {
+                        themed!(self, CyanBold)
+                    } else {
+                        DIM
+                    },
+                ),
+                Span::styled(
+                    title,
+                    if selected {
+                        Style::new().add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new()
+                    },
+                ),
+                Span::raw(" ".repeat(pad)),
+                Span::styled(tail, DIM),
+            ]));
+        }
+        lines.push(Line::from(vec![
+            key("↑↓"),
+            Span::raw(" select  "),
+            key("enter"),
+            Span::raw(" go on with it  "),
+            key("d"),
+            Span::raw(" delete  "),
+            key("a"),
+            Span::raw(if p.all {
+                " without -p runs  "
+            } else {
+                " with -p runs  "
+            }),
+            key("esc"),
+            Span::raw(" close"),
+        ]));
+        f.render_widget(Paragraph::new(lines), inner);
     }
 
     /// `/NAME args`: the project's skill NAME, for `args`; queued while the
@@ -1180,22 +1437,13 @@ impl App {
                 self.push(Entry::Info(s));
             }
             "/clear" | "/reset" | "/new" if idle => {
-                self.entries.truncate(1);
-                self.cache.truncate(1);
-                self.sel = None;
-                self.tools.clear();
-                self.scroll = 0;
+                self.reset_transcript();
                 let _ = self.cmd.send(Cmd::Clear);
                 self.phase = Phase::Prompt;
                 self.push(Entry::Info("new conversation".into()));
             }
             "/pilot" if idle => {
-                self.entries.truncate(1);
-                self.cache.truncate(1);
-                self.sel = None;
-                self.tools.clear();
-                self.scroll = 0;
-                self.progress = None;
+                self.reset_transcript();
                 self.phase = Phase::Prompt;
                 self.busy_since = Some(Instant::now());
                 let _ = self.cmd.send(Cmd::Pilot(!self.pilot));
@@ -1206,7 +1454,35 @@ impl App {
                 self.busy_since = Some(Instant::now());
                 let _ = self.cmd.send(Cmd::Compact);
             }
-            "/clear" | "/reset" | "/new" | "/compact" => {
+            "/resume" if idle => match line[name.len()..].trim() {
+                "" => self.open_picker(false),
+                id => self.resume(id.to_string()),
+            },
+            "/session" => {
+                let args: Vec<&str> = line.split_whitespace().skip(1).collect();
+                match args[..] {
+                    [] => {
+                        let _ = self.cmd.send(Cmd::Session);
+                    }
+                    ["record", l] => match Level::parse(l) {
+                        Some(level) if idle => {
+                            let _ = self.cmd.send(Cmd::Record(level));
+                        }
+                        Some(_) => self.notify("wait for the answer, or esc to interrupt it"),
+                        None => {
+                            self.notify(format!("/session record full, tokens or none, not '{l}'"))
+                        }
+                    },
+                    _ => self.notify("/session, or /session record full|tokens|none"),
+                }
+            }
+            "/rename" => match line[name.len()..].trim() {
+                "" => self.notify("/rename TITLE"),
+                title => {
+                    let _ = self.cmd.send(Cmd::Rename(title.to_string()));
+                }
+            },
+            "/clear" | "/reset" | "/new" | "/compact" | "/resume" => {
                 self.notify("wait for the answer, or esc to interrupt it")
             }
             "/think" | "/nothink" => {
@@ -1550,6 +1826,8 @@ impl App {
         let procs = self.ps.map(|_| self.procs.list());
         let input_h = if self.permission.is_some() {
             4
+        } else if let Some(p) = &self.picker {
+            p.list.len().clamp(1, PICK_ROWS) as u16 + 3
         } else if let Some(procs) = &procs {
             procs.len().clamp(1, PS_ROWS) as u16 + 3
         } else {
@@ -1600,6 +1878,8 @@ impl App {
 
         if self.permission.is_some() {
             self.draw_permission(f, input_area);
+        } else if self.picker.is_some() {
+            self.draw_picker(f, input_area);
         } else if let Some(procs) = &procs {
             self.draw_ps(f, input_area, procs);
         } else {
@@ -1722,6 +2002,18 @@ impl App {
                 (true, None) => "pilot · ".into(),
             },
             themed!(self, AccentMild),
+        );
+        let pilot = Span::styled(
+            format!(
+                "{}{}",
+                pilot.content,
+                match self.session.2 {
+                    Level::Full => "",
+                    Level::Tokens => "saved: tokens · ",
+                    Level::None => "not saved · ",
+                }
+            ),
+            pilot.style,
         );
         let mode = Span::styled(format!("  ⏵ {}", self.mode.label()), mode_style);
         let hint = Span::styled(" (shift+tab)", DIM);
@@ -2703,6 +2995,7 @@ mod tests {
             sandbox: None,
             collective: None,
             skills: Arc::default(),
+            pick_session: None,
         };
         let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
         app.message(Msg::Idle);
@@ -2747,6 +3040,7 @@ mod tests {
             sandbox: None,
             collective: None,
             skills: Arc::default(),
+            pick_session: None,
         };
         let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
         app.message(Msg::Ready {
@@ -2758,7 +3052,9 @@ mod tests {
         app.message(Msg::Idle);
         typed(&mut app, "fix the tests");
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(matches!(cmds.try_recv(), Ok(Cmd::Send(t)) if t == "fix the tests"));
+        assert!(
+            matches!(cmds.try_recv(), Ok(Cmd::Send { text, shown }) if text == "fix the tests" && shown == "fix the tests")
+        );
         app.message(Msg::Generating);
         app.message(Msg::Thinking("The user wants the tests fixed.".into()));
         app.message(Msg::ThinkingDone);
@@ -2836,6 +3132,7 @@ mod tests {
             sandbox: None,
             collective: None,
             skills: Arc::default(),
+            pick_session: None,
         };
         let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
         app.message(Msg::Idle);
@@ -2900,6 +3197,7 @@ mod tests {
             sandbox: None,
             collective: None,
             skills: Arc::default(),
+            pick_session: None,
         };
         let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
         app.message(Msg::Idle);
@@ -2963,6 +3261,7 @@ mod tests {
             sandbox: None,
             collective: None,
             skills: skills::find(&dir).into(),
+            pick_session: None,
         };
         let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
         app.message(Msg::Idle);
@@ -2972,7 +3271,7 @@ mod tests {
         assert_eq!(app.input.text, "/release ");
         typed(&mut app, "0.2.0");
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        let Ok(Cmd::Send(text)) = cmds.try_recv() else {
+        let Ok(Cmd::Send { text, .. }) = cmds.try_recv() else {
             panic!("no message sent");
         };
         assert!(text.contains("Bump the version."), "{text}");
@@ -3006,6 +3305,7 @@ mod tests {
             sandbox: None,
             collective: None,
             skills: Arc::default(),
+            pick_session: None,
         };
         let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
         app.message(Msg::Idle);
@@ -3111,6 +3411,7 @@ mod tests {
             sandbox: None,
             collective: None,
             skills: Arc::default(),
+            pick_session: None,
         };
         let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
         app.message(Msg::Pilot(true));
@@ -3144,6 +3445,7 @@ mod tests {
             sandbox: None,
             collective: None,
             skills: Arc::default(),
+            pick_session: None,
         };
         let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
         app.message(Msg::Idle);
@@ -3189,6 +3491,148 @@ mod tests {
         assert!(!screen(&mut app, 100, 20).contains("Shell commands running"));
     }
 
+    fn an_app(cmd: Sender<Cmd>) -> App {
+        let (own, _) = channel();
+        let opts = Options {
+            cwd: "/work/sessions".into(),
+            thinking: true,
+            accept_all: false,
+            mouse: false,
+            bell: false,
+            desktop: false,
+            theme: Theme::default(),
+            procs: Procs::default(),
+            sandbox: None,
+            collective: None,
+            skills: Arc::default(),
+            pick_session: None,
+        };
+        App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)))
+    }
+
+    #[test]
+    fn a_session_resumed() {
+        let (cmd, _cmds) = channel();
+        let mut app = an_app(cmd);
+        app.message(Msg::Idle);
+        app.message(Msg::User("an earlier message".into()));
+        // what was shown goes: the session's transcript replaces it
+        app.message(Msg::Resumed { thinking: false });
+        assert!(!app.thinking);
+        app.message(Msg::User("/release 0.4".into()));
+        app.message(Msg::Thought {
+            text: "The user wants a release.".into(),
+            secs: 2.5,
+        });
+        app.message(Msg::Answer("Releasing.".into()));
+        app.message(Msg::ShellRan {
+            cmd: "git tag".into(),
+            ok: true,
+            output: "v0.3".into(),
+        });
+        app.message(Msg::Session {
+            id: Some("20261210-120000-abcd".into()),
+            title: "Release 0.4".into(),
+            level: Level::Tokens,
+        });
+        let s = screen(&mut app, 80, 24);
+        println!("{s}");
+        assert!(!s.contains("an earlier message"), "{s}");
+        assert!(s.contains("/release 0.4"), "{s}");
+        // how long it took, as then
+        assert!(s.contains("Thought for 2s"), "{s}");
+        assert!(s.contains("Releasing."), "{s}");
+        assert!(s.contains("git tag"), "{s}");
+        // the level, when it isn't full
+        assert!(s.contains("saved: tokens"), "{s}");
+    }
+
+    #[test]
+    fn sessions_picked() {
+        let root = std::env::temp_dir().join(format!("vcode-ui-sessions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::at(root.clone());
+        let cwd = PathBuf::from("/work/sessions");
+        let mut ids = Vec::new();
+        for (i, first) in ["fix the tests", "write the docs", "a -p run"]
+            .iter()
+            .enumerate()
+        {
+            let source = if i == 2 {
+                session::Source::Headless
+            } else {
+                session::Source::Interactive
+            };
+            let log = session::Log::new(store.clone(), cwd.clone(), source, Level::Tokens);
+            let mut r = log.lock();
+            r.begin(crate::json::obj([("type", "session".into())]), first, "m");
+            r.record(crate::json::obj([
+                ("type", "user".into()),
+                ("text", (*first).into()),
+            ]));
+            r.turn(None, 1000 * (i + 1));
+            ids.push(r.id().unwrap().to_string());
+            drop(r);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let (cmd, cmds) = channel();
+        let mut app = an_app(cmd);
+        app.store = store.clone();
+        app.message(Msg::Idle);
+        typed(&mut app, "/resume");
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let s = screen(&mut app, 90, 24);
+        println!("{s}");
+        assert!(
+            s.contains("write the docs") && s.contains("fix the tests"),
+            "{s}"
+        );
+        // the -p run left out, until asked for
+        assert!(!s.contains("a -p run"), "{s}");
+        app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(screen(&mut app, 90, 24).contains("a -p run"));
+        app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        // the last updated first: down to the first one, and delete it
+        app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(store.list(&cwd, false).len(), 2, "asked first");
+        app.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(store.list(&cwd, false).len(), 1);
+        // the one left, resumed
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.picker.is_none());
+        assert!(matches!(cmds.try_recv(), Ok(Cmd::Resume(id)) if id == ids[1]));
+        assert!(app.busy());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn session_commands() {
+        let (cmd, cmds) = channel();
+        let mut app = an_app(cmd);
+        app.message(Msg::Idle);
+        for (line, ok) in [
+            ("/session", true),
+            ("/session record none", true),
+            ("/session record most", false),
+            ("/rename Fix the parser", true),
+            ("/rename", false),
+            ("/resume 2026", true),
+        ] {
+            typed(&mut app, line);
+            app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            let sent = cmds.try_recv();
+            assert_eq!(sent.is_ok(), ok, "{line}");
+            match sent {
+                Ok(Cmd::Record(l)) => assert_eq!(l, Level::None),
+                Ok(Cmd::Rename(t)) => assert_eq!(t, "Fix the parser"),
+                Ok(Cmd::Resume(id)) => assert_eq!(id, "2026"),
+                Ok(Cmd::Session) | Err(_) => {}
+                Ok(_) => panic!("{line}: another command"),
+            }
+        }
+    }
+
     #[test]
     fn select_and_copy() {
         let (cmd, _cmds) = channel();
@@ -3205,6 +3649,7 @@ mod tests {
             sandbox: None,
             collective: None,
             skills: Arc::default(),
+            pick_session: None,
         };
         let mut app = App::new(opts, cmd, own, Arc::new(AtomicBool::new(false)));
         // not the system's, in a test
@@ -3320,6 +3765,7 @@ mod tests {
             sandbox: None,
             collective: None,
             skills: Arc::default(),
+            pick_session: None,
         };
         let mut app = App::new(opts, cmd, own, stop.clone());
         app.message(Msg::Idle);
