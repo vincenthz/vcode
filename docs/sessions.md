@@ -1,0 +1,468 @@
+# Sessions
+
+*Design, not implemented yet.*
+
+A session is a conversation kept on disk: vcode can go on with it after
+quitting (`--continue`, `--resume`), go back to an earlier message and take
+another way from there (rewind, which also puts the files back as they were),
+and list, rename, export or delete it.
+
+What makes it hard here is the model running on this machine. Codex or
+opencode resume by sending the history to a server again: free for them. For
+vcode, resuming means the model processing every token again, ~750 tok/s on
+the 35B-A3B and ~170 tok/s on the 27B (M2 Max): a session of 150k tokens comes
+back in 3.5 minutes, or 15. So vcode keeps, besides the conversation, the
+model's state after it (the attention layers' kv cache and the recurrent
+states), and reads it back in a second or two; and falls back to processing
+the tokens again when that state is gone or doesn't fit the model.
+
+## What a session keeps
+
+Three records of the same conversation, each needed when the next isn't there:
+
+| record | what | size | resume with it |
+|---|---|---|---|
+| events | the messages, the model's answers and calls, the tools' results, the settings, as JSON lines | ~the text | any model: the conversation is written again by its chat template and processed (slow) |
+| tokens | the conversation as token ids, biv's `Transcript` | ~2 bytes a token | a model of the same vocabulary: processed again (slow), exactly as it was |
+| state | the kv cache of the attention layers, appended each turn, and the recurrent states at each user message | ~22 KB a token (35B-A3B), ~68 KB (27B) | the same model file and backend: read back (fast), exactly as it was |
+
+The events are the record of the session: the transcript is shown from them,
+the picker lists from them, the other two are caches of what the model made
+of them, and may be missing.
+
+### The state's size
+
+From the models' GGUF headers: both are hybrids, one layer in four attention
+(the others keep a recurrent state of a fixed size), and biv's Metal backend
+keeps the kv cache in f16.
+
+| | 35B-A3B (Q8_0) | 27B (Q4_1) |
+|---|---|---|
+| attention layers (+ MTP head) | 10 + 1 | 16 + 1 |
+| kv cache per token | 22 KB | 68 KB |
+| a session of 150k tokens | 3.4 GB | 10 GB |
+| recurrent states, at each checkpoint | ~60 MB | ~150 MB |
+| read back from the SSD | < 1 s | ~2 s |
+| processed again instead | ~3.5 min | ~15 min |
+
+The CPU backend keeps the cache in f32: twice that, and not interchangeable
+with Metal's.
+
+## Recording levels
+
+How much is kept is the recording level:
+
+| level | kept | resume | rewind |
+|---|---|---|---|
+| `full` (default) | events, tokens, state | about a second | instant |
+| `tokens` | events, tokens | the tokens processed again: minutes | the files at once, the conversation processed again up to there |
+| `none` | nothing | | |
+
+It is set in the configuration (`record = "full"`), for one launch with
+`--record full|tokens|none`, and while running for the current session with
+`/session record LEVEL`:
+
+- `full` to `tokens`: the session's state is deleted at once (the rows a fork
+  still uses excepted, see [Forks](#forks)), freeing the disk.
+- `tokens` to `full`: the conversation's state, in memory, is written at once
+  (in the background, between turns: GBs, a few seconds), with a checkpoint,
+  then appended as usual. The user messages before have no checkpoint: a
+  rewind to one of them processes the tokens again.
+- to `none`: the session's files are deleted, as if it had never been saved.
+- from `none`: the conversation is saved as it is now. vcode keeps the
+  session's events in memory whatever the level, so this is only writing
+  them out (and the tokens, and the state if `full`).
+
+`/session` shows the session: its id, title, level, the disk it takes, and how
+long it would take to resume. The status line shows the level when it isn't
+`full`.
+
+A session whose state was evicted (see [The state's budget](#the-states-budget))
+is a `tokens` session from then on: there is a single fallback.
+
+## On disk
+
+```
+~/.local/share/vcode/                    ($XDG_DATA_HOME/vcode, as vms/ and hosts/)
+  sessions/<dir>-<hash>/                 the sessions of one working directory
+    <id>/
+      meta.json                          title, timestamps, model, level, parent: rewritten whole
+      events.jsonl                       appended
+      tokens.bivt                        biv Transcript, rewritten at the end of each turn
+      lock                               held by the vcode that has it open
+      state/
+        <segment>.kv                     kv cache rows, appended at the end of each turn
+        <segment>.<pos>.ckpt             recurrent states after <pos> tokens
+  prefixes/<hash>.kv                     the kv cache of a system prompt and tools
+  shadow/<dir>-<hash>.git                the snapshots of the files, for rewinds
+~/.config/vcode/config                  ($XDG_CONFIG_HOME/vcode, as collective/)
+```
+
+- **The project** is the working directory, canonical (symlinks resolved):
+  each clone or worktree has its sessions, and `--continue` never takes one of
+  another directory. `<dir>` is its last component, for reading; `<hash>`
+  tells apart two of the same name.
+- **A session's id** sorts by time, newest last: `20261210-143012-k3f9`
+  (local time, then random). Commands take any unique prefix of it, or its
+  title.
+- **Nothing is written** before the first message: starting vcode and
+  quitting leaves no empty session.
+- **A segment** is a run of the conversation from its system prompt: a session
+  starts with segment 0, and a compaction starts the next (the conversation is
+  replaced by its summary, so its state starts again). The state of a segment
+  before the last is deleted, unless a fork uses it.
+- **The system prompt's state** is shared: a session's `.kv` starts after its
+  system prompt, whose rows are in `prefixes/`, by the hash of the system
+  prompt and tools (a few thousand tokens: ~100 MB on the 35B-A3B, ~300 MB on
+  the 27B, saved once rather than per session). It also lets vcode start
+  without processing the system prompt, which it does at each launch today.
+
+### Events
+
+One JSON object per line, each with `seq` (from 0, one more each line) and
+`t` (milliseconds since the epoch):
+
+```jsonl
+{"seq":0,"t":…,"type":"session","v":1,"id":"20261210-143012-k3f9","cwd":"/Users/me/src/p","vcode":"0.1.0","source":"interactive","model":{"name":"hf.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF:Q8_0","file":"Qwen3.6-35B-A3B-Q8_0.gguf","fingerprint":"…"},"backend":"metal","context":262144,"sub_context":131072,"pilot":false,"thinking":true,"effort":"medium","system":"<hash>","parent":null}
+{"seq":1,"t":…,"type":"snapshot","tree":"9fceb02…"}
+{"seq":2,"t":…,"type":"user","text":"the tests fail, fix them","pos":4211}
+{"seq":3,"t":…,"type":"answer","reasoning":"…","text":"…","calls":[{"id":7,"name":"bash","args":{"command":"cargo test"}}]}
+{"seq":4,"t":…,"type":"call","id":7,"title":"cargo test","ok":false,"summary":"2 failed","result":"…"}
+{"seq":5,"t":…,"type":"turn","tokens":9120,"pending":12,"interrupted":false,"stats":"…"}
+```
+
+| type | what |
+|---|---|
+| `session` | the first line: the session's settings, model, system prompt (hash), and for a fork its parent |
+| `user` | a message of the user, `pos` the tokens of the conversation before it; `skill` when it came through `/NAME` |
+| `carry` | text given to the model with the next message: a `!` command's output, a summary after a compaction |
+| `answer` | a turn of the model: its reasoning, text, and calls |
+| `call` | a call's result as the model got it, with what the transcript shows: title, diff, summary, whether it was allowed |
+| `turn` | the end of a turn: the conversation's tokens then (what `tokens.bivt` and the state are written up to), interrupted or not |
+| `task` | a subagent's events, nested: `{"type":"task","call":7,"event":{…}}` |
+| `compact` | the conversation replaced by a summary: a new segment starts |
+| `settings` | pilot mode, thinking, effort, context sizes, the level, changed |
+| `snapshot` | the files' tree in the shadow repository, before a user message |
+| `checkpoint` | the recurrent states were saved after `pos` tokens |
+| `title` | a title, and where it comes from: `first`, `model`, `user` |
+
+What isn't kept: the text as it streams (an answer is written when it is
+done), the approvals asked, the progress shown while loading. A tool's result
+is kept as the model got it: already cut to what fits.
+
+The pilot's plan needs nothing of its own: it is in the `update_plan` calls.
+
+The JSON is vcode's own (`src/json.rs`), not a library's: a writer and a
+reader of the little the events use. Objects, arrays, strings (every escape,
+`\u` with surrogate pairs), integers, `true`, `false`, `null`; no floats
+(nothing here is one). The writer puts no newline in a line (they are
+escaped in strings), keeps the keys in the order given, and writes a `seq`
+and `t` first. The reader reads a log line by line, and a last line cut short
+(a crash in the middle of a write) is left out, not an error. A tool call's
+arguments are what biv gives: names and strings.
+
+### `meta.json`
+
+What the picker shows, so that listing a project reads one small file per
+session rather than their logs: the title and where it came from, the first
+message, created and updated times, the model, the level, the turns, the
+tokens, the bytes of each record, the parent and fork point, `source`
+(`interactive` or `headless`), and `deleted` (see [Forks](#forks)). Written
+whole (a temporary file renamed over it) when one of those changes. It can be
+made again from the events.
+
+### When things are written
+
+- **Events**: each line appended and flushed when what it records is done.
+- **Tokens**: `tokens.bivt` written whole (temporary file, renamed) at each
+  `turn`: a few hundred KB at most.
+- **State**: at the end of each turn, the rows of the tokens processed in it
+  are appended to the segment's `.kv`; before each user message, a checkpoint.
+  On Metal, the buffers are in unified memory: the rows are copied out on the
+  agent's thread before the next turn, then written on a thread of their own,
+  so the next turn doesn't wait for the disk.
+
+A crash loses the turn being generated: resuming takes the conversation as it
+was at the last `turn`, and the events after it are shown, marked as lost, but
+not given to the model. An interrupted turn (esc) is an ordinary `turn`.
+
+### The configuration
+
+vcode has no configuration file yet; this is the first, `config`, in the
+INI style:
+
+```ini
+# the sessions kept: full, tokens or none (--record for one launch)
+[sessions]
+record = full
+# the state of all sessions, at most (--state-budget)
+state-budget = 32g
+```
+
+Sections in brackets, `key = value` lines (the value up to the end of the
+line, spaces around it removed), and comments on lines of their own, from `#`
+or `;`. No quotes, no escapes, nothing on several lines: what vcode will put
+there is words and sizes. A key or section vcode doesn't know is said once
+at startup, and left out; a value it can't read is an error, which says the
+file and the line. Flags override the file; without it, the defaults above.
+
+## Resuming
+
+```sh
+vcode -c                         # --continue: the last session of this directory
+vcode -r                         # --resume: a picker of this directory's sessions
+vcode -r 20261210-1430           # a session, by id (any unique prefix) or title
+vcode -c -p "now also the docs"
+```
+
+`-c` was `--ctx`'s: the context's size is `--ctx` only from then on (it is
+set seldom, and `/context` changes it while running), and the README and
+`--help` say so. In vcode, `/resume` opens the picker; the conversation going
+on is kept, as any other.
+
+**The picker** lists the directory's sessions, the last updated first: title,
+when, turns, model, and how long it would take to resume (`~1 s` with its
+state, `~3 min` without). Headless sessions are left out unless asked
+(`--all`, or a key in the picker). Enter resumes, `r` renames, `d` deletes.
+
+**What comes back**: the transcript, shown from the events at once, subagents'
+calls included (collapsed as before, ctrl+o shows them); pilot mode and its
+plan; thinking and effort; the context sizes; what was to be carried with the
+next message. Not the permission mode: it is what this launch says, so that a
+session that accepted everything doesn't silently accept everything again.
+
+**The model** is the session's: `--resume` and `--continue` load it, unless
+`-m` names another. Then, by what fits:
+
+1. the same model file and backend, and its state there: the state read back,
+   then the tokens after the last checkpoint processed (the end of the last
+   answer: a few);
+2. a model of the same vocabulary: the tokens processed again;
+3. another model (`-m`, or `/resume` from a vcode running another): the
+   conversation written again from the events by this model's chat template,
+   then processed.
+
+Processing the tokens again happens in the background: the transcript is
+there and the input accepts a message, which waits for it; the status line
+shows the progress. At the end of it, a `full` session's state is written
+(the same as going from `tokens` to `full`).
+
+**The system prompt** stays the one the session started with: its tokens and
+state depend on it. When what it was made of has changed since (the date,
+the branch, AGENTS.md, the skills), the next message says so in a line, as a
+`carry`.
+
+**Two vcode on one session**: the one that has it holds its `lock`; another
+opening it is offered a fork instead.
+
+### The context's size
+
+A session's state holds the rows of the tokens of its conversation, whatever
+the size of the context they were processed in: a context's size changes
+the memory vcode allocates, not what is saved. So the state follows the
+conversation:
+
+- `/context` changing the size is a `settings` event, and a session resumes
+  in its last size (unless `--ctx` says another);
+- when a smaller context makes the conversation smaller, the state is made
+  smaller with it: the conversation is compacted to fit (a new segment,
+  whose state is written from the summary), and the rows of the segment
+  before are deleted (unless a fork uses them). This happens with `/context`
+  going below what the conversation needs (80% of the new size, as today),
+  and with a session resumed with a `--ctx` too small for it;
+- `/context sub` only changes the subagents', which have no saved state.
+
+A context too small for the conversation was refused by `/context` until
+now; with sessions it compacts instead, saying so first, as when the context
+fills up.
+
+## Rewinding
+
+Esc twice when the agent is idle and the input empty (or `/rewind`) lists the
+user messages of the conversation; the one chosen goes back into the input,
+to edit and send again, and the conversation and the files go back to how they
+were before it:
+
+- **The conversation**: the session forks there (see [Forks](#forks)): the
+  new session goes on, the old one is kept as it was. With the state, the
+  fork starts at once: the kv rows up to the message, and the checkpoint the
+  message has. Without, its tokens up to there are processed again.
+- **The files**: put back as they were in the snapshot taken before that
+  message: what the agent's edits and commands changed, and the user's own
+  changes since. Before putting them back, the tree as it is now is
+  snapshotted too, and recorded in the old session: nothing is lost, only out
+  of the way.
+
+### Snapshots
+
+A git repository of vcode's own, in `shadow/`, bare, whose work tree is the
+working directory: never the project's repository, which it doesn't touch,
+and the project needn't be one. Before each user message: `git add -A` then
+`git write-tree` (fast once its index knows the files), and the tree's hash in
+a `snapshot` event. Putting back: `git read-tree` and `git checkout-index`,
+and the files the snapshot doesn't have but the tree has now removed. What the
+`.gitignore` files ignore isn't snapshotted, so it isn't put back (`target/`,
+`node_modules/`).
+
+With `--sandbox`, the files change on the other machine: the shadow
+repository is there, in the work directory's parent, and the commands run
+there through the sandbox's ssh connection. A sandbox without git rewinds the
+conversation only, and says so.
+
+What a rewind can't undo, and says so when the commands since might have done
+it: what is outside the working directory (packages installed, a database),
+what was pushed or sent, and commits made in the project's repository (their
+files come back, the commits stay).
+
+The shadow repository is garbage-collected with the sessions: a tree no
+session has a `snapshot` of goes with the next `git gc`.
+
+## Forks
+
+A fork is a session that starts as a prefix of another: rewinding makes one,
+at the message chosen, and `/fork [TITLE]` makes one where the conversation
+is: the files are left as they are, and vcode goes on in the fork (named
+TITLE, or the parent's title with "(fork)"), the parent kept as it was, to
+`/resume` later. Between turns only: with the agent working, `/fork` waits for
+the turn to end, as a message would. The fork's first checkpoint is taken
+then (with the state), so that it starts from its parent's rows at once.
+
+A fork records its parent and where it forks (`parent: {id, seq, pos}` in its
+`session` event), and keeps only what comes after:
+
+- its events are the parent's up to `seq`, then its own;
+- its state is the parent's kv rows up to `pos`, the parent's checkpoint at
+  `pos`, then its own rows;
+- its tokens are written whole, as any session's (they are small).
+
+A parent is deleted from the user's view at once (`deleted` in its
+`meta.json`), but its files go only when no fork uses them, and only what no
+fork uses: the events up to the last fork point stay, and the state rows up to
+the last fork's `pos`. Exporting a fork writes its parent's events in front of
+its own: an export stands alone.
+
+## The state's budget
+
+The state of all sessions together is kept under `state_budget` (32 GB by
+default): when a write would go past it, the state least recently used goes,
+a whole segment at a time, until it fits. A fork's use counts as a use of the
+parent's rows it starts from; evicting rows a fork uses makes the fork a
+`tokens` session too. The system prompts' state counts, and goes when no
+session's state uses it and it hasn't been used at startup for a while.
+
+The events and tokens are never deleted but by the user (`delete`, `prune`).
+
+## Titles
+
+A session is named by its first message (cut to a line) until the model
+names it: once the first answer is done and vcode idle, the model writes a
+title (a chat of its own, thinking off, a few tokens: a second or two on the
+35B-A3B), from the first message and answer. `/rename TITLE` names it, and
+from then on nothing else does: a title of the model's arriving after a rename
+is dropped.
+
+## Subagents
+
+A task's subagent is not a session of its own: its events go into the
+parent's log (`task`), so that the transcript shows what it did when the
+session is resumed, but not its tokens or state. Its report, the `task`
+call's result, is part of the conversation as any result: a subagent is not
+resumed, its work lives on in what it reported.
+
+## Headless runs
+
+`-p` saves its session as any other (`source: "headless"`), at the level of
+the configuration or `--record`: `-p "…" -c` goes on with the last one,
+`-p "…" -r ID` with another. They are left out of the picker and of a
+bare `--continue` in the interface, unless asked with `--all`.
+`--record none` saves nothing, as `-p` does today.
+
+## On a vcode server
+
+A conversation on a vcode server has its tokens and state there: the client
+has only the text. So the server keeps them, under its own budget
+(`vcode serve --state-budget`, in its own data directory), for the client that
+made them:
+
+- `Open` carries the session's id and level; with `full`, the server writes
+  the state as vcode does, under (client's key, session id), so that no other
+  member of the collective can open it.
+- `Resume(id, tokens)` asks a server to go on with a session it has: it reads
+  the state back and checks it holds those tokens; if it hasn't it (evicted,
+  another server, not `full`), it says so, and the client opens a conversation
+  and has it written again from its events (as for another model).
+- The client records, in `meta.json`, which server had the session, and asks
+  that one first.
+
+The protocol's version goes up to 3: a server of version 2 resumes
+conversations from their events only.
+
+## Commands
+
+| command | does |
+|---|---|
+| `vcode -c/--continue`, `-r/--resume [ID]` | go on with a session |
+| `--record full\|tokens\|none`, `--state-budget N` | the level and the budget, for this launch |
+| `vcode sessions list [--all] [DIR]` | the sessions of a directory (the current one), headless ones with `--all` |
+| `vcode sessions rename ID TITLE` | as `/rename` |
+| `vcode sessions delete ID` | delete a session (its files go once no fork uses them) |
+| `vcode sessions export ID [-o FILE]` | the session's events, a fork's with its parent's, as JSON lines |
+| `vcode sessions prune [--older-than 30d] [--all-dirs]` | delete sessions not updated since |
+| `/resume`, `/rewind` (esc esc) | in vcode |
+| `/fork [TITLE]` | go on in a fork of the session, from where it is |
+| `/session`, `/session record LEVEL` | the session, and its level |
+| `/rename TITLE` | name the session |
+
+`/clear`, and `/pilot` (which starts a new conversation), start a new session;
+the one before is kept.
+
+## What biv needs
+
+- **The state on disk**: a snapshot written and read in parts, versioned and
+  checked: the model's fingerprint (from its GGUF header and tensors' layout,
+  not the whole file), the backend and its types, whether the MTP head drafts
+  (a drafting session needs its history). Restoring from the rows `0..n` of
+  the attention layers and a checkpoint of the recurrent states at `n`;
+  copying out the rows `a..b`, and a checkpoint, of a session.
+- **A conversation written from its messages**: adding a user message, an
+  answer (reasoning, text, calls) and the tools' results to a chat without
+  generating, as the chat template writes them, to rebuild a session from its
+  events for another model.
+
+## Stages
+
+1. **Events and tokens**: the JSON reader and writer, the configuration
+   file, the log, `meta.json`, the levels `tokens` and `none`,
+   `-c/--continue` (`--ctx` losing `-c`), `-r/--resume`, the picker,
+   `/rename`, titles, `vcode sessions`. Resuming processes the tokens again.
+   Nothing new in biv.
+2. **The state**: biv's snapshots on disk, the level `full`, the budget, the
+   system prompts' state saved (a faster start, too), `/context` compacting
+   rather than refusing.
+3. **Rewinds**: checkpoints, forks and `/fork`, the shadow repository.
+4. **Another model**: biv's conversation from messages, sessions rebuilt from
+   their events.
+5. **Servers**: the state kept on the server, `Resume`, protocol 3.
+
+## Prior art
+
+How the others do it, and what was taken:
+
+- **Codex** keeps a session as JSON lines, in `~/.codex/sessions/YYYY/MM/DD/`,
+  with a SQLite index made again from them when it is out of date; resumes from
+  its last compaction and what follows; makes the file only once the session is
+  used; forks and rewinds into a new file that points into the old one, never
+  changed; has the subagents' sessions apart, linked to their parent. Its
+  history format changed under it once (two live side by side), and the
+  sessions' code is ~60k lines. Taken: the log as the record, the file made
+  late, forks that point into their parent.
+- **opencode** keeps everything in one SQLite database (it moved from JSON
+  files, then to a second schema), with a server owning the sessions and the
+  interfaces its clients; titles by the model, kept from being overwritten by a
+  rename; rewinds that put the files back from a shadow git repository; a
+  turn cut by a crash resumed at restart. A SQLite schema the macOS system
+  library didn't support broke every session on macOS 12 once. Taken: the
+  shadow repository, the titles, ids that sort by time.
+
+Neither has a resume that costs anything: the model's state is the thing they
+don't have to keep, and the one vcode must.
