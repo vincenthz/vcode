@@ -1,8 +1,9 @@
 # Sessions
 
-*Design. Stages 1 (events and tokens) and 2 (the state) are implemented:
-see [Stage 1, as built](#stage-1-as-built) and
-[Stage 2, as built](#stage-2-as-built) for where they differ from what
+*Design. Stages 1 (events and tokens), 2 (the state) and 3 (rewinds and
+forks) are implemented: see [Stage 1, as built](#stage-1-as-built),
+[Stage 2, as built](#stage-2-as-built) and
+[Stage 3, as built](#stage-3-as-built) for where they differ from what
 follows.*
 
 A session is a conversation kept on disk: vcode can go on with it after
@@ -535,6 +536,69 @@ the one before is kept.
 - **Shown**: `/session` says the state's size and the budget's use, and the
   picker marks the sessions resumed from their state (`state`), without a
   time estimate.
+
+### Stage 3, as built
+
+- **Messages**: a `user` event has `pos`, `pending`, `generated` (the
+  conversation's tokens before it, those not processed yet, those the
+  model generated) and `segment` (the compactions before it), what a
+  rewind cuts the tokens at. A compaction writes the conversation it ends
+  as `tokens.<segment>.bivt`, and a compaction that fails (cleared) is a
+  `compact` event too, without a summary. Messages of sessions from before
+  stage 3 have none: they aren't listed for rewinds.
+- **Rewinds** list the session's messages (a fork's parent's included) in
+  the interface's bottom panel, the last selected; enter rewinds. The
+  conversation then is the current one cut at `pos` (or, before a
+  compaction, that segment's tokens), and its state, when the session's
+  has a checkpoint there (a turn's end: every message but the first
+  after a resume from tokens), is its parent's; otherwise its tokens are
+  processed, from the system prompt's state in `prefixes/` when it starts
+  with this conversation's (a rewind to the first message: 0.4 s rather
+  than 3). The fork is then resumed as any session (0.4 s from the state
+  on the 35B-A3B), its message put back in the input. Rewinding says how
+  many files were put back, and whether commands (`bash` calls, `!`)
+  ran since.
+- **Forks**: `meta.json` and the header have `parent: {id, seq, pos}`; a
+  fork's `events.jsonl` has its header then its own events, its `seq`s
+  after its parent's; `Store::load` and `export` put the parent's before
+  `seq` (recursively) after the header. A fork's tokens are written whole,
+  with its parent's segments' before its own (`tokens.<n>.bivt`, small).
+  Its state is `state/0.base` (`<parent id> <segment> <pos>`: 28 bytes)
+  until it writes rows of its own: its rows before `pos` are those of the
+  parent's segment, and its first checkpoint the parent's at `pos`; the
+  base may name the parent's own parent, when the checkpoint is there.
+  Reading it back follows the bases up to the first segment, then the
+  system prompt's prefix.
+- **Kept for forks**: a session deleted (`d` in the picker, `vcode
+  sessions delete`, `prune`, `/session record none`) that has forks gets
+  `deleted` in its `meta.json`, is hidden, and keeps its events and the
+  state segments forks' bases name; it goes when its last fork does. A
+  compaction, the level going down from `full` and a state written again
+  keep those segments too, and a session's segments are never numbered
+  again. A segment a fork starts from is touched when the fork is read
+  back or written, so that the budget evicts it after the fork; evicted
+  anyway, the fork resumes from its tokens.
+- **A fork left empty** (a rewind, then nothing sent) is deleted when vcode
+  leaves it for another session, and at the next startup if vcode quit in
+  it. A `/fork` followed by nothing is deleted the same way.
+- **Snapshots**: a `snapshot` event (`tree`, `place`: `here` or the
+  sandbox's label) before each user message, at the levels `tokens` and
+  `full`; `why: "rewind"` for the one a rewind takes before putting the
+  files back. The shadow repository is `shadow/<dir>-<hash>.git` (with
+  `--sandbox`, `.vcode-shadow/<name>.git` next to the work directory
+  there), its index shared by the sessions of the directory (a vcode
+  snapshotting while another does waits for git's lock), and each session's
+  snapshots are commits on `refs/vcode/<id>`, so that git keeps them; the
+  ref goes with the session, and `prune` runs `git gc --auto`. The
+  project's `.git/info/exclude` is the shadow's too. A file new since the
+  last snapshot over 16 MB is left out from then on (listed in the
+  shadow's `vcode-big`), and a directory with over 100,000 files not
+  ignored isn't snapshotted at all. Putting back is `git read-tree --reset
+  -u`: only the files that differ are written, those the snapshot doesn't
+  have removed (and the directories they empty). On this repository, a
+  snapshot takes 50 ms the first time, 25 ms then. Snapshots that fail
+  (no git) are said once, and rewinds then put back the conversation only.
+  Not tested in a sandbox yet.
 
 ## Prior art
 

@@ -335,6 +335,26 @@ record = tokens
 state-budget = 64g
 ```
 
+**Rewinding** goes back to one of your messages: esc twice (with the input
+empty and the model idle) or `/rewind` lists them, and the one picked comes
+back in the input, to edit and send again, with the conversation and the
+files as they were before it. The conversation goes on in a fork of the
+session, which starts from its state (at once at the level `full`; its
+tokens processed again at the level `tokens`), and the session is kept as
+it was, to `/resume`. The files are put back from the snapshot vcode takes
+before each of your messages, in a git repository of its own
+(`~/.local/share/vcode/shadow/`, or next to the work directory with
+`--sandbox`), never the project's: what the `.gitignore` files ignore
+isn't snapshotted, nor a new file over 16 MB, and the files as they were
+before the rewind are snapshotted in the session left. What commands did
+besides the directory's files (packages, databases, commits, pushes) isn't
+undone, and the rewind says so when commands ran since. `/fork [TITLE]`
+goes on in a fork from where the conversation is, the files left as they
+are. A fork keeps only what is its own, the rest is its parent's: deleting
+a session that has forks hides it, and its files go with its last fork. A
+fork left without a message of its own is deleted, as a session never
+starts before its first message.
+
 A `-p` run is saved too, apart from the interface's sessions: `-c` and
 `-r` take them with `--all` (and `-p` with `-c` or `-r ID` takes them
 always), and it says its id at the end.
@@ -355,6 +375,8 @@ Sessions on a vcode server (`--compute`) can't be resumed yet. See
 
 - enter sends; shift+enter, alt+enter, ctrl+j, or `\` then enter, start a new line
 - esc interrupts the model or a running command; messages typed while it works are queued
+- esc twice, with the input empty and the model idle (or `/rewind`), rewinds:
+  see [Sessions](#sessions)
 - ctrl+t shows the reasoning, ctrl+o expands tool output and diffs
 - pgup/pgdn or the mouse wheel scroll
 - drag over the transcript to select, and the selection is copied when the
@@ -382,7 +404,7 @@ Sessions on a vcode server (`--compute`) can't be resumed yet. See
   kitty, WezTerm, Ghostty, foot: this also works over ssh; in tmux, `set -g
   allow-passthrough on`), else through `osascript` or `notify-send`
 
-Commands: `/clear` (a new session), `/resume`, `/session`, `/rename`, `/ps`, `/collective`, `/compact` (replace the conversation with the model's
+Commands: `/clear` (a new session), `/resume`, `/session`, `/rename`, `/rewind`, `/fork`, `/ps`, `/collective`, `/compact` (replace the conversation with the model's
 summary of it, which also happens by itself at 80% of the context), `/pilot`,
 `/think`, `/nothink`, `/mode`, `/context`, `/bell`, `/notify`, `/sandbox`, `/skills`, `/help`, `/quit`,
 and `/NAME` for each of the project's skills.
@@ -406,7 +428,8 @@ tasks that start from then on. Sizes are tokens, or with `k` or `m`.
 | `src/sandbox.rs` | sandboxes: ssh hosts and vemu VMs, the tools' operations there, copying both ways |
 | `src/tar.rs` | the tar archives the copies go in, and `cksum`'s CRC |
 | `src/session.rs` | sessions: their events and tokens written as they come, `meta.json`, the lock, listed, found, replayed |
-| `src/state.rs` | the model's state of the sessions and the system prompts on disk, read back, under the budget |
+| `src/state.rs` | the model's state of the sessions and the system prompts on disk, read back, under the budget; forks' from their parents' |
+| `src/shadow.rs` | the snapshots of the working directory's files, in a git repository of vcode's own, for rewinds |
 | `src/json.rs` | a small JSON reader and writer, for the sessions' files |
 | `src/config.rs` | the configuration file (INI) |
 | `src/conv.rs` | conversations with the model, here (a chat on the engine) or on a server, and the saved system prompts |

@@ -126,7 +126,11 @@ mod tests {
     fn budget() {
         let (s, w) = read("[sessions]\nstate-budget = 8g\n").unwrap();
         assert_eq!((s.state_budget, w.len()), (Some(8_000_000_000), 0));
-        assert!(read("[sessions]\nstate-budget = lots\n").unwrap_err().contains("config:2"));
+        assert!(
+            read("[sessions]\nstate-budget = lots\n")
+                .unwrap_err()
+                .contains("config:2")
+        );
     }
 
     #[test]

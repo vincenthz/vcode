@@ -35,6 +35,7 @@ use biv::engine::Engine;
 use biv::model::Model;
 use biv::sampler::SamplerConfig;
 use biv::tokenizer::Tokenizer;
+use biv::transcript::Transcript;
 
 use crate::conv::{self, Conversation, Local, Opened, Prefixes, Remote, Servers};
 use crate::json::{Value, obj};
@@ -142,6 +143,25 @@ pub enum Cmd {
     Record(Level),
     /// name the session
     Rename(String),
+    /// go on in a fork of the session, named this or after it
+    Fork(Option<String>),
+    /// list the messages of the session to rewind to
+    Rewinds,
+    /// rewind to the message of the user of this `seq`
+    Rewind(i64),
+}
+
+/// A message of the user to rewind to
+#[derive(Debug, Clone)]
+pub struct Point {
+    /// of its event
+    pub seq: i64,
+    /// as shown
+    pub text: String,
+    /// when it was sent, ms
+    pub t: u64,
+    /// its files can be put back
+    pub files: bool,
 }
 
 /// The user's answer to a tool call that needs approval
@@ -262,6 +282,10 @@ pub enum Msg {
         title: String,
         level: Level,
     },
+    /// the messages of the session to rewind to, the first first
+    Rewinds(Vec<Point>),
+    /// rewound to a message: its text, to edit and send again
+    Rewound(String),
 }
 
 /// Tool calls answered in one request before stopping
@@ -630,6 +654,8 @@ fn session<'m>(
         Source::Interactive
     };
     let log = Log::new(Default::default(), cfg.cwd.clone(), source, cfg.record);
+    // the forks of rewinds left at the last exit
+    log.lock().store().sweep(&cfg.cwd);
     let _ = tx.send(Msg::Session {
         id: None,
         title: String::new(),
@@ -650,6 +676,14 @@ fn session<'m>(
         state: None,
         state_budget: cfg.state_budget,
         state_failed: false,
+        segment: 0,
+        shadow: Some(match &cfg.sandbox {
+            Some(s) => crate::shadow::Shadow::there(s.clone()),
+            None => crate::shadow::Shadow::here(
+                session::Store::default().shadow(&cfg.cwd),
+                cfg.cwd.clone(),
+            ),
+        }),
         worker: Worker {
             local,
             remote: cfg.remote.clone(),
@@ -739,6 +773,13 @@ fn session<'m>(
             }
             Cmd::Record(level) => agent.record_level(level),
             Cmd::Rename(title) => agent.rename(&title),
+            Cmd::Fork(title) => agent.fork(title),
+            Cmd::Rewinds => agent.rewinds(),
+            Cmd::Rewind(seq) => {
+                agent.worker.stop.store(false, Ordering::SeqCst);
+                agent.rewind(seq);
+                let _ = tx.send(Msg::Idle);
+            }
         }
     }
     Ok(())
@@ -797,6 +838,10 @@ struct Agent<'m> {
     state_budget: u64,
     /// writing the state failed: not tried again in this session
     state_failed: bool,
+    /// the conversation's segment: compactions so far in the session
+    segment: usize,
+    /// the files' snapshots, None once they can't be taken
+    shadow: Option<crate::shadow::Shadow>,
     worker: Worker<'m>,
 }
 
@@ -1982,17 +2027,35 @@ impl Agent<'_> {
     /// A message of the user, answered with as many tool calls as it takes;
     /// `shown` as the user sees it
     fn request(&mut self, text: String, shown: String) {
-        {
+        let began = {
             let mut log = self.worker.log.lock();
             if !log.began() {
                 let header = self.header();
                 log.begin(header, &shown, &self.model_spec);
             }
-            log.record(
-                obj([("type", "user".into()), ("text", text.as_str().into())])
-                    .with("shown", (shown != text).then_some(shown)),
-            );
+            log.level() != Level::None
+        };
+        if began {
+            self.snapshot(None);
         }
+        // where it goes in the conversation: a rewind goes back there
+        let t = self.chat.transcript();
+        let at = t.as_ref().map(|t| {
+            obj([
+                ("pos", t.tokens.len().into()),
+                ("pending", t.pending.into()),
+                ("generated", t.generated.len().into()),
+                ("segment", self.segment.into()),
+            ])
+        });
+        let mut ev = obj([("type", "user".into()), ("text", text.as_str().into())])
+            .with("shown", (shown != text).then_some(shown));
+        if let Some(Value::Obj(fields)) = at {
+            for (k, v) in fields {
+                ev.set(&k, v);
+            }
+        }
+        self.worker.log.lock().record(ev);
         self.session_shown();
         let mut text = text;
         if !self.carry.is_empty() {
@@ -2079,6 +2142,7 @@ impl Agent<'_> {
                     ("summary", summary.trim().into()),
                     ("tokens", before.into()),
                 ]));
+                self.end_segment();
                 let plan = self.worker.plan.take();
                 self.clear();
                 self.next_segment();
@@ -2104,6 +2168,9 @@ impl Agent<'_> {
                 .info("compaction interrupted; the conversation is unchanged".into()),
             Err(e) => {
                 // no room even for the summary: start over
+                self.worker
+                    .record(obj([("type", "compact".into()), ("tokens", before.into())]));
+                self.end_segment();
                 self.clear();
                 self.next_segment();
                 self.worker.send(Msg::Error(format!(
@@ -2263,10 +2330,7 @@ impl Agent<'_> {
             if log.level() != Level::Full || !log.began() {
                 return;
             }
-            (
-                log.meta().map(|m| m.dir.clone()),
-                log.store().root.clone(),
-            )
+            (log.meta().map(|m| m.dir.clone()), log.store().root.clone())
         };
         let Some(dir) = dir.filter(|d| !d.as_os_str().is_empty()) else {
             return;
@@ -2292,12 +2356,319 @@ impl Agent<'_> {
             Err(e) => {
                 self.state_failed = true;
                 self.state = None;
-                let _ = std::fs::remove_dir_all(dir.join("state"));
+                crate::state::drop_state(&dir);
                 self.worker.send(Msg::Error(format!(
                     "saving the model's state: {e}; the session is saved without it from now on"
                 )));
             }
         }
+    }
+
+    /// The conversation's segment ends, before a compaction replaces it:
+    /// its tokens kept, for rewinds there
+    fn end_segment(&mut self) {
+        let t = self.chat.transcript();
+        self.worker.log.lock().keep_tokens(self.segment, t.as_ref());
+        self.segment += 1;
+    }
+
+    /// The files snapshotted, recorded in the session (`why`, but before a
+    /// message of the user): the tree's id. Said when they can't be, and not
+    /// tried again.
+    fn snapshot(&mut self, why: Option<&str>) -> Option<String> {
+        let id = self.worker.log.lock().id()?.to_string();
+        let sh = self.shadow.as_ref()?;
+        let t = Instant::now();
+        match sh.snapshot(&id) {
+            Ok(tree) => {
+                trace::event(
+                    self.worker.trace,
+                    &format!("files snapshotted in {:.2}s", t.elapsed().as_secs_f64()),
+                    &tree,
+                );
+                self.worker.record(
+                    obj([
+                        ("type", "snapshot".into()),
+                        ("tree", tree.as_str().into()),
+                        ("place", sh.place().into()),
+                    ])
+                    .with("why", why),
+                );
+                Some(tree)
+            }
+            Err(e) => {
+                self.shadow = None;
+                self.worker.info(format!(
+                    "the files aren't snapshotted ({e}): a rewind puts back the conversation only"
+                ));
+                None
+            }
+        }
+    }
+
+    /// The session going on, its directory and what is needed to fork it,
+    /// or why it can't be
+    fn forkable(&self) -> Result<(session::Meta, Vec<Value>, i64, Source, session::Store), String> {
+        let log = self.worker.log.lock();
+        let meta = match (log.meta(), log.level()) {
+            (_, Level::None) => {
+                return Err("this session isn't saved: /session record tokens first".into());
+            }
+            (Some(m), _) if !m.dir.as_os_str().is_empty() => m.clone(),
+            (Some(_), _) => return Err("this session couldn't be saved".into()),
+            (None, _) => {
+                return Err("nothing yet: the session begins with your first message".into());
+            }
+        };
+        if self.chat.transcript().is_none() {
+            return Err(
+                "this needs the model here, not on a vcode server (--compute local)".into(),
+            );
+        }
+        Ok((
+            meta,
+            log.events(),
+            log.seq(),
+            log.source(),
+            log.store().clone(),
+        ))
+    }
+
+    /// `/fork [TITLE]`: the conversation goes on in a fork of the session,
+    /// the session kept as it is
+    fn fork(&mut self, title: Option<String>) {
+        let (meta, events, seq, source, store) = match self.forkable() {
+            Ok(x) => x,
+            Err(e) => return self.worker.send(Msg::Error(e)),
+        };
+        let Some(header) = events.into_iter().next() else {
+            return self
+                .worker
+                .send(Msg::Error("the session has no header".into()));
+        };
+        let t = self.chat.transcript();
+        let at = session::Parent {
+            id: meta.id.clone(),
+            seq,
+            pos: self.chat.n_tokens(),
+        };
+        let title = title.unwrap_or_else(|| format!("{} (fork)", meta.title));
+        let fork = match store.fork(
+            &meta,
+            header,
+            at,
+            &title,
+            Titled::User,
+            meta.turns,
+            source,
+            t.as_ref(),
+            self.segment,
+        ) {
+            Ok(f) => f,
+            Err(e) => return self.worker.send(Msg::Error(e)),
+        };
+        // its state starts from this session's checkpoint
+        let n = self.chat.n_past();
+        let base = self
+            .state
+            .as_ref()
+            .filter(|w| w.end() == n)
+            .and_then(|w| w.base_at(n));
+        let (dir, id) = (fork.dir.clone(), fork.id.clone());
+        if let Err(e) = self.worker.log.lock().go_on_in(fork) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return self.worker.send(Msg::Error(format!("forking: {e}")));
+        }
+        self.state = None;
+        self.state_failed = false;
+        if meta.level == Level::Full {
+            match base.map(|b| crate::state::start_fork(&dir, b)) {
+                Some(Ok(w)) => self.state = Some(w),
+                _ => self.save_state(),
+            }
+        }
+        self.worker.info(format!(
+            "forked: the conversation goes on in session {id}, \"{title}\"; session {} is kept as it was (/resume {})",
+            meta.id, meta.id
+        ));
+        self.session_shown();
+    }
+
+    /// The messages of the session to rewind to, sent to the interface
+    fn rewinds(&self) {
+        let events = match self.forkable() {
+            Ok((_, events, ..)) => events,
+            Err(e) => return self.worker.send(Msg::Error(format!("no rewinds: {e}"))),
+        };
+        let here = self.shadow.as_ref().map(|s| s.place());
+        let mut points = Vec::new();
+        // the place of the snapshot before the next message
+        let mut snap: Option<String> = None;
+        for e in &events {
+            match e.str("type") {
+                Some("snapshot") if e.get("why").is_none() => {
+                    snap = e.str("place").map(str::to_string)
+                }
+                Some("user") => {
+                    if let (Some(seq), Some(_)) = (e.int("seq"), e.usize("pos")) {
+                        points.push(Point {
+                            seq,
+                            text: e.str("shown").or(e.str("text")).unwrap_or("").to_string(),
+                            t: e.int("t").unwrap_or(0).max(0) as u64,
+                            files: snap.is_some() && snap == here,
+                        });
+                    }
+                    snap = None;
+                }
+                _ => {}
+            }
+        }
+        if points.is_empty() {
+            return self
+                .worker
+                .info("no message to rewind to in this session".into());
+        }
+        self.worker.send(Msg::Rewinds(points));
+    }
+
+    /// Rewind to the message of the user `seq`: the conversation goes on in
+    /// a fork from before it, the session kept as it is, and the files are
+    /// put back as they were then (as they are now snapshotted first)
+    fn rewind(&mut self, seq: i64) {
+        let fail = |w: &Worker, e: String| w.send(Msg::Error(format!("rewinding: {e}")));
+        let (meta, events, _, source, store) = match self.forkable() {
+            Ok(x) => x,
+            Err(e) => return fail(&self.worker, e),
+        };
+        let Some(i) = events
+            .iter()
+            .position(|e| e.str("type") == Some("user") && e.int("seq") == Some(seq))
+        else {
+            return fail(&self.worker, "no such message".into());
+        };
+        let ev = events[i].clone();
+        let (Some(pos), Some(segment)) = (ev.usize("pos"), ev.usize("segment")) else {
+            return fail(&self.worker, "that message predates rewinds".into());
+        };
+        let pending = ev.usize("pending").unwrap_or(0);
+        let generated = ev.usize("generated").unwrap_or(0);
+        // the conversation then
+        let whole = if segment == self.segment {
+            self.chat.transcript()
+        } else {
+            session::segment_tokens(&meta.dir, segment)
+        };
+        let Some(whole) = whole
+            .filter(|t| pos <= t.tokens.len() && generated <= t.generated.len() && pending <= pos)
+        else {
+            return fail(
+                &self.worker,
+                "the conversation before that message isn't saved".into(),
+            );
+        };
+        let then = Transcript {
+            tokens: whole.tokens[..pos].to_vec(),
+            pending,
+            generated: whole.generated[..generated].to_vec(),
+        };
+        // its model's state, from this session's
+        let base = if segment == self.segment && meta.level == Level::Full {
+            self.state.as_ref().and_then(|w| w.base_at(pos - pending))
+        } else {
+            None
+        };
+        let turns = events[..i]
+            .iter()
+            .filter(|e| e.str("type") == Some("user"))
+            .count();
+        let at = session::Parent {
+            id: meta.id.clone(),
+            seq,
+            pos,
+        };
+        let fork = match store.fork(
+            &meta,
+            events[0].clone(),
+            at,
+            &meta.title,
+            meta.titled,
+            turns,
+            source,
+            Some(&then),
+            segment,
+        ) {
+            Ok(f) => f,
+            Err(e) => return fail(&self.worker, e),
+        };
+        if let Some(b) = base {
+            let _ = crate::state::start_fork(&fork.dir, b);
+        }
+
+        // the files, as they were before the message
+        let snap = events[..i]
+            .iter()
+            .rev()
+            .take_while(|e| e.str("type") != Some("user"))
+            .find(|e| e.str("type") == Some("snapshot") && e.get("why").is_none())
+            .and_then(|e| {
+                Some((
+                    e.str("tree")?.to_string(),
+                    e.str("place").unwrap_or("here").to_string(),
+                ))
+            });
+        let here = self.shadow.as_ref().map(|s| s.place());
+        let files = match (snap, here) {
+            (None, _) => {
+                "the files weren't put back: they have no snapshot from before that message".into()
+            }
+            (Some(_), None) => "the files weren't put back: they can't be snapshotted".into(),
+            (Some((_, place)), Some(here)) if place != here => {
+                format!("the files weren't put back: they were snapshotted in {place}")
+            }
+            (Some((tree, _)), Some(_)) => match self.snapshot(Some("rewind")) {
+                None => "the files weren't put back: they can't be snapshotted".into(),
+                Some(now) => match self.shadow.as_ref().map(|s| s.restore(&now, &tree)) {
+                    Some(Ok(0)) => "the files are as they were then".to_string(),
+                    Some(Ok(n)) => format!(
+                        "{n} file{} put back as before that message; as they were until now, they are kept in session {}'s snapshots",
+                        if n == 1 { "" } else { "s" },
+                        meta.id
+                    ),
+                    Some(Err(e)) => format!("the files weren't put back: {e}"),
+                    None => "the files weren't put back".into(),
+                },
+            },
+        };
+        // what the commands since did elsewhere stays
+        let ran = events[i..].iter().any(|e| {
+            let e = match e.str("type") {
+                Some("task") => e.get("event"),
+                _ => Some(e),
+            };
+            e.is_some_and(|e| {
+                (e.str("type") == Some("call") && e.str("tool") == Some(Tool::Bash.name()))
+                    || (e.str("type") == Some("carry") && e.get("shell").is_some())
+            })
+        });
+
+        // the conversation then
+        let text = ev.str("shown").or(ev.str("text")).unwrap_or("").to_string();
+        self.resume(&fork.id, Given::default());
+        if self.worker.log.lock().id() != Some(fork.id.as_str()) {
+            return;
+        }
+        self.worker.info(format!(
+            "rewound: the conversation goes on in session {} from before that message; session {} is kept as it was (/resume {})",
+            fork.id, meta.id, meta.id
+        ));
+        self.worker.info(files);
+        if ran {
+            self.worker.info(
+                "commands ran since: what they did besides this directory's files (packages, databases, commits, pushes) isn't undone"
+                    .into(),
+            );
+        }
+        self.worker.send(Msg::Rewound(text));
     }
 
     /// The conversation replaced by a summary: its state starts again, in
@@ -2326,6 +2697,7 @@ impl Agent<'_> {
         self.worker.log.lock().restart();
         self.state = None;
         self.state_failed = false;
+        self.segment = 0;
         self.session_shown();
     }
 
@@ -2344,7 +2716,7 @@ impl Agent<'_> {
             if let Some(dir) = &dir
                 && !dir.as_os_str().is_empty()
             {
-                let _ = std::fs::remove_dir_all(dir.join("state"));
+                crate::state::drop_state(dir);
             }
             self.state = None;
         }
@@ -2596,7 +2968,9 @@ impl Agent<'_> {
         let dir = saved.meta.dir.clone();
         let mut read = false;
         if saved.meta.level == Level::Full && crate::state::has_state(&dir) {
-            let _ = tx.send(Msg::Status(format!("reading back the state of session {id}")));
+            let _ = tx.send(Msg::Status(format!(
+                "reading back the state of session {id}"
+            )));
             match crate::state::restore(
                 &mut *self.chat,
                 &dir,
@@ -2624,14 +2998,24 @@ impl Agent<'_> {
                 "session {id}: processing its {n} tokens again"
             )));
             let t = Instant::now();
-            match self.chat.restore(tokens) {
+            // its system prompt's state read back, if it is this one's
+            let restored = if crate::state::restore_from_prefix(
+                &mut *self.chat,
+                &crate::state::prefixes_dir(),
+                tokens,
+            ) {
+                Ok(())
+            } else {
+                self.chat.restore(tokens)
+            };
+            match restored {
                 Ok(()) => {
                     let _ = tx.send(Msg::Info(format!(
                         "session {id} resumed in {:.1}s",
                         t.elapsed().as_secs_f64()
                     )));
                     // its state written again, for the next time
-                    let _ = std::fs::remove_dir_all(dir.join("state"));
+                    crate::state::drop_state(&dir);
                     self.save_state();
                 }
                 Err(e) => {
@@ -2644,8 +3028,14 @@ impl Agent<'_> {
         }
         let _ = tx.send(Msg::Context(self.chat.n_past()));
 
-        // what was to go with the next message, the plan, the calls' ids
+        // what was to go with the next message, the plan, the calls' ids,
+        // the conversation's segment
         self.carry = session::pending_carry(&saved.events);
+        self.segment = saved
+            .events
+            .iter()
+            .filter(|e| e.str("type") == Some("compact"))
+            .count();
         self.worker.plan = saved
             .events
             .iter()

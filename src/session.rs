@@ -12,7 +12,13 @@
 //!   [`Transcript`]), written at the end of each turn, which a resume
 //!   processes again;
 //! - `meta.json`: what the list of sessions shows, rewritten whole;
-//! - `lock`: locked by the vcode that has the session open.
+//! - `lock`: locked by the vcode that has the session open;
+//! - `tokens.<n>.bivt`: the conversation of its segment `n` (before the
+//!   `n+1`th compaction), for rewinds there.
+//!
+//! A fork (a rewind, `/fork`) starts as a prefix of another session, its
+//! parent: its events are its parent's before a point, then its own, and
+//! its parent is kept, hidden once deleted, as long as a fork needs it.
 //!
 //! [`Recorder`] keeps the session going on, [`Store`] the sessions of a
 //! directory, and [`replay`] turns the events back into the messages the
@@ -203,8 +209,40 @@ pub struct Meta {
     pub source: Source,
     /// the working directory
     pub cwd: String,
+    /// of a fork
+    pub parent: Option<Parent>,
+    /// deleted by the user, kept for its forks
+    pub deleted: bool,
     /// where it is: not saved
     pub dir: PathBuf,
+}
+
+/// Where a fork starts in its parent
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parent {
+    pub id: String,
+    /// the first of the parent's events the fork doesn't have
+    pub seq: i64,
+    /// tokens of the conversation then
+    pub pos: usize,
+}
+
+impl Parent {
+    pub fn to_json(&self) -> Value {
+        obj([
+            ("id", self.id.as_str().into()),
+            ("seq", self.seq.into()),
+            ("pos", self.pos.into()),
+        ])
+    }
+
+    pub fn from_json(v: &Value) -> Option<Parent> {
+        Some(Parent {
+            id: v.str("id")?.to_string(),
+            seq: v.int("seq")?,
+            pos: v.usize("pos").unwrap_or(0),
+        })
+    }
 }
 
 impl Meta {
@@ -224,6 +262,8 @@ impl Meta {
             ("source", self.source.name().into()),
             ("cwd", self.cwd.as_str().into()),
         ])
+        .with("parent", self.parent.as_ref().map(Parent::to_json))
+        .with("deleted", self.deleted.then_some(true))
     }
 
     fn from_json(v: &Value, dir: PathBuf) -> Option<Meta> {
@@ -246,6 +286,8 @@ impl Meta {
                 Source::Interactive
             },
             cwd: s("cwd"),
+            parent: v.get("parent").and_then(Parent::from_json),
+            deleted: v.bool("deleted").unwrap_or(false),
             dir,
         })
     }
@@ -325,7 +367,10 @@ fn locked(dir: &Path) -> bool {
 /// A session read back
 pub struct Saved {
     pub meta: Meta,
+    /// its header, then a fork's parent's events, then its own
     pub events: Vec<Value>,
+    /// of `events`, after the header, those of the parent
+    pub inherited: usize,
     /// None when it has none, or they can't be read
     pub tokens: Option<Transcript>,
 }
@@ -337,6 +382,51 @@ impl Saved {
             .first()
             .filter(|e| e.str("type") == Some("session"))
     }
+}
+
+/// The events of the session in `dir`, a fork's parent's first (after its
+/// header): and how many are its parent's
+pub fn events_of(dir: &Path) -> Result<(Vec<Value>, usize), String> {
+    events_in(dir, 0)
+}
+
+fn events_in(dir: &Path, depth: usize) -> Result<(Vec<Value>, usize), String> {
+    let text = fs::read_to_string(dir.join("events.jsonl")).map_err(|e| e.to_string())?;
+    let mut own = read_events(&text)?;
+    let parent = own
+        .first()
+        .filter(|h| h.str("type") == Some("session"))
+        .and_then(|h| h.get("parent"))
+        .and_then(Parent::from_json);
+    let (Some(p), Some(project)) = (parent, dir.parent()) else {
+        return Ok((own, 0));
+    };
+    if depth > 100 {
+        return Err("forks of forks, too deep".into());
+    }
+    let (theirs, _) = events_in(&project.join(&p.id), depth + 1)
+        .map_err(|e| format!("its parent session {}: {e}", p.id))?;
+    let theirs: Vec<Value> = theirs
+        .into_iter()
+        .skip(1)
+        .filter(|e| e.int("seq").is_some_and(|s| s < p.seq))
+        .collect();
+    let n = theirs.len();
+    let rest = own.split_off(1.min(own.len()));
+    own.extend(theirs);
+    own.extend(rest);
+    Ok((own, n))
+}
+
+/// The tokens of the conversation of segment `n` of the session in `dir`
+pub fn segment_tokens(dir: &Path, n: usize) -> Option<Transcript> {
+    let b = fs::read(dir.join(format!("tokens.{n}.bivt"))).ok()?;
+    Transcript::from_bytes(&b).ok()
+}
+
+/// Whether events, as lines, have a message of the user
+fn has_user<'a>(mut lines: impl Iterator<Item = &'a str>) -> bool {
+    lines.any(|l| json::parse(l).is_ok_and(|e| e.str("type") == Some("user")))
 }
 
 /// The events of an `events.jsonl`: a last line cut short (a crash while it
@@ -380,6 +470,24 @@ impl Store {
         self.root.join(crate::sandbox::project_id(cwd))
     }
 
+    /// The shadow repository of the files of the working directory whose
+    /// sessions are in `project`
+    pub fn shadow_of(&self, project: &Path) -> PathBuf {
+        let name = project.file_name().unwrap_or_default().to_string_lossy();
+        self.root
+            .parent()
+            .unwrap_or(&self.root)
+            .join("shadow")
+            .join(format!("{name}.git"))
+    }
+
+    /// The shadow repository of `cwd`'s files
+    pub fn shadow(&self, cwd: &Path) -> PathBuf {
+        self.shadow_of(&self.project(cwd))
+    }
+
+    /// The sessions of the directory `dir`, those deleted but kept for
+    /// their forks included
     fn metas(dir: &Path) -> Vec<Meta> {
         let Ok(entries) = fs::read_dir(dir) else {
             return Vec::new();
@@ -396,9 +504,7 @@ impl Store {
     /// only if `all`
     pub fn list(&self, cwd: &Path, all: bool) -> Vec<Meta> {
         let mut metas = Store::metas(&self.project(cwd));
-        if !all {
-            metas.retain(|m| m.source == Source::Interactive);
-        }
+        metas.retain(|m| !m.deleted && (all || m.source == Source::Interactive));
         metas
     }
 
@@ -443,17 +549,134 @@ impl Store {
     /// The session `id` of `cwd`, read back
     pub fn load(&self, cwd: &Path, id: &str) -> Result<Saved, String> {
         let meta = self.find(cwd, id)?;
-        let text = fs::read_to_string(meta.dir.join("events.jsonl"))
-            .map_err(|e| format!("session {}: {e}", meta.id))?;
-        let events = read_events(&text).map_err(|e| format!("session {}: {e}", meta.id))?;
+        let (events, inherited) =
+            events_of(&meta.dir).map_err(|e| format!("session {}: {e}", meta.id))?;
         let tokens = fs::read(meta.dir.join("tokens.bivt"))
             .ok()
             .and_then(|b| Transcript::from_bytes(&b).ok());
         Ok(Saved {
             meta,
             events,
+            inherited,
             tokens,
         })
+    }
+
+    /// A fork of the session `parent`, made on disk (its header, its meta,
+    /// its tokens `transcript`, in its segment `segment`), not opened: its
+    /// events `parent`'s before `at.seq`, then those recorded once it is;
+    /// `header` the first, its settings
+    #[allow(clippy::too_many_arguments)]
+    pub fn fork(
+        &self,
+        parent: &Meta,
+        mut header: Value,
+        at: Parent,
+        title: &str,
+        titled: Titled,
+        turns: usize,
+        source: Source,
+        transcript: Option<&Transcript>,
+        segment: usize,
+    ) -> Result<Meta, String> {
+        let t = now_ms();
+        let id = new_id(t);
+        let project = parent.dir.parent().ok_or("a session without a directory")?;
+        let dir = project.join(&id);
+        header.set("id", id.as_str());
+        header.set("source", source.name());
+        header.set("parent", at.to_json());
+        let meta = Meta {
+            id,
+            title: one_line(title, 200),
+            titled,
+            first: parent.first.clone(),
+            created: t,
+            updated: t,
+            model: parent.model.clone(),
+            level: parent.level,
+            turns,
+            tokens: transcript.map_or(at.pos, Transcript::len),
+            source,
+            cwd: parent.cwd.clone(),
+            parent: Some(at),
+            deleted: false,
+            dir: dir.clone(),
+        };
+        let made = (|| -> std::io::Result<()> {
+            fs::create_dir_all(&dir)?;
+            let header = prepend(header, [("seq", 0i64.into()), ("t", t.into())]);
+            fs::write(dir.join("events.jsonl"), format!("{}\n", header.line()))?;
+            if let Some(t) = transcript {
+                write_atomic(
+                    &dir.join("tokens.bivt"),
+                    &t.to_bytes(TokenEncoding::Compact),
+                )?;
+            }
+            // the conversations of the segments before, for rewinds there
+            for n in 0..segment {
+                let name = format!("tokens.{n}.bivt");
+                let from = parent.dir.join(&name);
+                if from.exists() {
+                    fs::copy(from, dir.join(&name))?;
+                }
+            }
+            meta.write()
+        })();
+        if let Err(e) = made {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(format!("forking session {}: {e}", parent.id));
+        }
+        Ok(meta)
+    }
+
+    /// The forks of `cwd` that have nothing of their own (made by a rewind,
+    /// then left) deleted, unless open: a session is never kept before its
+    /// first message
+    pub fn sweep(&self, cwd: &Path) {
+        for m in Store::metas(&self.project(cwd)) {
+            if m.parent.is_some()
+                && !m.deleted
+                && !locked(&m.dir)
+                && fs::read_to_string(m.dir.join("events.jsonl"))
+                    .is_ok_and(|t| !has_user(t.lines().skip(1)))
+            {
+                let _ = self.remove(&m);
+            }
+        }
+    }
+
+    /// The sessions of the directory `project` forked from `id`
+    fn forks_of(project: &Path, id: &str) -> Vec<Meta> {
+        Store::metas(project)
+            .into_iter()
+            .filter(|m| m.parent.as_ref().is_some_and(|p| p.id == id))
+            .collect()
+    }
+
+    /// Delete the session of `meta`: hidden, its model's state but what
+    /// its forks use deleted, while it has forks; its files otherwise, and
+    /// its parent's if it was kept for it only
+    fn remove(&self, meta: &Meta) -> Result<(), String> {
+        let project = meta.dir.parent().ok_or("a session without a directory")?;
+        let fail = |e: std::io::Error| format!("session {}: {e}", meta.id);
+        if !Store::forks_of(project, &meta.id).is_empty() {
+            let mut m = meta.clone();
+            m.deleted = true;
+            m.write().map_err(fail)?;
+            crate::state::drop_state(&meta.dir);
+            return Ok(());
+        }
+        fs::remove_dir_all(&meta.dir).map_err(fail)?;
+        crate::shadow::forget(&self.shadow_of(project), &meta.id);
+        if let Some(p) = &meta.parent
+            && let Some(pm) = Meta::read(&project.join(&p.id))
+            && pm.deleted
+            && !locked(&pm.dir)
+        {
+            let _ = self.remove(&pm);
+        }
+        Ok(())
     }
 
     /// Name the session `query` of `cwd`
@@ -486,17 +709,16 @@ impl Store {
         if locked(&meta.dir) {
             return Err(format!("session {} is open in another vcode", meta.id));
         }
-        fs::remove_dir_all(&meta.dir).map_err(|e| format!("session {}: {e}", meta.id))?;
+        self.remove(&meta)?;
         Ok(meta)
     }
 
     /// The events of the session `query` of `cwd`, as JSON lines
     pub fn export(&self, cwd: &Path, query: &str) -> Result<(Meta, String), String> {
         let meta = self.find(cwd, query)?;
-        let text = fs::read_to_string(meta.dir.join("events.jsonl"))
-            .map_err(|e| format!("session {}: {e}", meta.id))?;
+        let (events, _) = events_of(&meta.dir).map_err(|e| format!("session {}: {e}", meta.id))?;
         let mut out = String::new();
-        for ev in read_events(&text).map_err(|e| format!("session {}: {e}", meta.id))? {
+        for ev in events {
             out.push_str(&ev.line());
             out.push('\n');
         }
@@ -514,11 +736,13 @@ impl Store {
         };
         let mut deleted = Vec::new();
         for p in projects {
+            // forks first: their parents may go with them
             for m in Store::metas(&p) {
-                if m.updated < before && !locked(&m.dir) && fs::remove_dir_all(&m.dir).is_ok() {
+                if !m.deleted && m.updated < before && !locked(&m.dir) && self.remove(&m).is_ok() {
                     deleted.push(m);
                 }
             }
+            crate::shadow::tidy(&self.shadow_of(&p));
             // an empty project's directory goes too
             let _ = fs::remove_dir(&p);
         }
@@ -530,9 +754,10 @@ impl Store {
 fn append_event(dir: &Path, mut ev: Value) -> std::io::Result<()> {
     let path = dir.join("events.jsonl");
     let text = fs::read_to_string(&path)?;
-    let next = read_events(&text)
+    // a fork's after its parent's
+    let next = events_of(dir)
         .ok()
-        .and_then(|e| e.last().and_then(|e| e.int("seq")))
+        .and_then(|(e, _)| e.iter().filter_map(|e| e.int("seq")).max())
         .map_or(0, |s| s + 1);
     ev.set("seq", next);
     let mut f = OpenOptions::new().append(true).open(&path)?;
@@ -576,6 +801,8 @@ pub struct Recorder {
     level: Level,
     /// the events, as written: the header first
     lines: Vec<String>,
+    /// of `lines`, after the header, those of a fork's parent: not written
+    inherited: usize,
     /// recorded before the session began, written after its header
     pending: Vec<Value>,
     /// the next event's
@@ -605,6 +832,7 @@ impl Recorder {
             source,
             level,
             lines: Vec::new(),
+            inherited: 0,
             pending: Vec::new(),
             seq: 0,
             meta: None,
@@ -684,6 +912,8 @@ impl Recorder {
             tokens: 0,
             source: self.source,
             cwd: self.cwd.to_string_lossy().into_owned(),
+            parent: None,
+            deleted: false,
             dir: PathBuf::new(),
         });
         self.first_message = Some(first.to_string());
@@ -747,12 +977,32 @@ impl Recorder {
         let dir = self.store.project(&self.cwd).join(&meta.id);
         meta.dir = dir.clone();
         meta.level = self.level;
+        // a fork's parent gone since: its events written here
+        if self.inherited > 0
+            && let Some(p) = &meta.parent
+            && !dir.with_file_name(&p.id).join("events.jsonl").exists()
+        {
+            meta.parent = None;
+            self.inherited = 0;
+            if let Some(h) = self.lines.first_mut()
+                && let Ok(mut v) = json::parse(h)
+            {
+                v.set("parent", Value::Null);
+                *h = v.line();
+            }
+        }
+        let inherited = self.inherited;
         let made = fs::create_dir_all(&dir)
             .map_err(|e| e.to_string())
             .and_then(|_| lock(&dir))
             .and_then(|lock| {
                 let mut f = File::create(dir.join("events.jsonl")).map_err(|e| e.to_string())?;
-                let mut all = self.lines.join("\n");
+                let own = self
+                    .lines
+                    .iter()
+                    .take(1)
+                    .chain(self.lines.iter().skip(1 + inherited));
+                let mut all = own.cloned().collect::<Vec<_>>().join("\n");
                 all.push('\n');
                 f.write_all(all.as_bytes()).map_err(|e| e.to_string())?;
                 Ok((lock, f))
@@ -794,6 +1044,54 @@ impl Recorder {
         self.write_meta();
     }
 
+    /// The conversation of segment `n` kept, as it ends: a compaction
+    /// starts the next
+    pub fn keep_tokens(&mut self, n: usize, transcript: Option<&Transcript>) {
+        let (Some(t), Some(m), Some(_)) = (transcript, &self.meta, &self.file) else {
+            return;
+        };
+        let path = m.dir.join(format!("tokens.{n}.bivt"));
+        if let Err(e) = write_atomic(&path, &t.to_bytes(TokenEncoding::Compact)) {
+            self.failed("tokens", e);
+        }
+    }
+
+    /// The next event's `seq`
+    pub fn seq(&self) -> i64 {
+        self.seq
+    }
+
+    /// The session's events so far, its header first
+    pub fn events(&self) -> Vec<Value> {
+        self.lines
+            .iter()
+            .filter_map(|l| json::parse(l).ok())
+            .collect()
+    }
+
+    /// Go on in `fork`, made from the session going on where it is: its
+    /// events from now on recorded there
+    pub fn go_on_in(&mut self, fork: Meta) -> Result<(), String> {
+        let lock = lock(&fork.dir)?;
+        self.drop_if_empty();
+        let file = OpenOptions::new()
+            .append(true)
+            .open(fork.dir.join("events.jsonl"))
+            .map_err(|e| format!("session {}: {e}", fork.id))?;
+        let header = fs::read_to_string(fork.dir.join("events.jsonl"))
+            .map_err(|e| format!("session {}: {e}", fork.id))?;
+        let header = header.lines().next().unwrap_or("").to_string();
+        self.lock = Some(lock);
+        self.file = Some(file);
+        if let Some(h) = self.lines.first_mut() {
+            *h = header;
+        }
+        self.inherited = self.lines.len().saturating_sub(1);
+        self.named = fork.titled != Titled::First;
+        self.meta = Some(fork);
+        Ok(())
+    }
+
     fn write_tokens(&mut self, transcript: Option<&Transcript>) {
         let (Some(t), Some(m), Some(_)) = (transcript, &self.meta, &self.file) else {
             return;
@@ -819,10 +1117,11 @@ impl Recorder {
             (_, Level::None) => {
                 self.file = None;
                 self.lock = None;
+                // kept, hidden, if forks need it
                 if let Some(m) = &self.meta
                     && !m.dir.as_os_str().is_empty()
                 {
-                    let _ = fs::remove_dir_all(&m.dir);
+                    let _ = self.store.remove(m);
                 }
             }
             (Level::None, _) => {
@@ -872,13 +1171,38 @@ impl Recorder {
         Some((first, answer))
     }
 
+    /// A fork left without a message of its own deleted: as a session that
+    /// never had one, nothing of it is kept
+    fn drop_if_empty(&mut self) {
+        let Some(m) = &self.meta else {
+            return;
+        };
+        if m.parent.is_none()
+            || m.dir.as_os_str().is_empty()
+            || has_user(
+                self.lines
+                    .iter()
+                    .skip(1 + self.inherited)
+                    .map(String::as_str),
+            )
+        {
+            return;
+        }
+        let m = m.clone();
+        self.file = None;
+        self.lock = None;
+        let _ = self.store.remove(&m);
+    }
+
     /// A new session, the one going on closed: nothing until its first
     /// message
     pub fn restart(&mut self) {
+        self.drop_if_empty();
         self.file = None;
         self.lock = None;
         self.meta = None;
         self.lines.clear();
+        self.inherited = 0;
         self.pending.clear();
         self.seq = 0;
         self.first_message = None;
@@ -900,6 +1224,7 @@ impl Recorder {
         self.file = Some(file);
         self.level = saved.meta.level;
         self.lines = saved.events.iter().map(Value::line).collect();
+        self.inherited = saved.inherited;
         self.seq = saved
             .events
             .iter()
@@ -935,6 +1260,9 @@ impl Recorder {
             };
         };
         let mut s = format!("session {} · {}\n", m.id, m.title);
+        if let Some(p) = &m.parent {
+            s.push_str(&format!("a fork of session {}\n", p.id));
+        }
         s.push_str(&format!(
             "{} message{} · {} tokens · started {}\n",
             m.turns,
@@ -1110,7 +1438,7 @@ fn replay_one(ev: &Value, task: Option<usize>, out: &mut Vec<Msg>) {
         }),
         "info" => send(Msg::Info(s("text"))),
         "error" => send(Msg::Error(s("text"))),
-        "compact" => send(Msg::Answer(s("summary"))),
+        "compact" if !s("summary").is_empty() => send(Msg::Answer(s("summary"))),
         _ => {}
     }
 }
@@ -1302,6 +1630,137 @@ mod tests {
         assert_eq!(out.lines().count(), 9);
         assert!(store.delete(&cwd, &id).is_ok());
         assert!(store.list(&cwd, true).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn forks() {
+        let root = tmp("forks");
+        let store = Store::at(root.clone());
+        let cwd = PathBuf::from("/work/proj");
+        let log = Log::new(
+            store.clone(),
+            cwd.clone(),
+            Source::Interactive,
+            Level::Tokens,
+        );
+        let t = |n: usize| Transcript {
+            tokens: (0..n as u32).collect(),
+            pending: 0,
+            generated: Vec::new(),
+        };
+        let parent = {
+            let mut r = log.lock();
+            r.begin(header(), "one", "m");
+            r.record(user("one"));
+            r.record(obj([("type", "answer".into()), ("text", "1".into())]));
+            r.turn(Some(&t(10)), 10);
+            r.keep_tokens(0, Some(&t(10)));
+            r.record(user("two"));
+            r.record(obj([("type", "answer".into()), ("text", "2".into())]));
+            r.turn(Some(&t(20)), 20);
+            r.meta().unwrap().clone()
+        };
+        // a rewind to "two" (seq 4): the events before it
+        let events = log.lock().events();
+        assert_eq!(events[4].str("text"), Some("two"));
+        let at = Parent {
+            id: parent.id.clone(),
+            seq: 4,
+            pos: 10,
+        };
+        let f = store
+            .fork(
+                &parent,
+                events[0].clone(),
+                at,
+                &parent.title,
+                parent.titled,
+                1,
+                Source::Interactive,
+                Some(&t(10)),
+                1,
+            )
+            .unwrap();
+        assert!(
+            f.dir.join("tokens.0.bivt").exists(),
+            "the segments before, copied"
+        );
+        let saved = store.load(&cwd, &f.id).unwrap();
+        let types: Vec<&str> = saved.events.iter().filter_map(|e| e.str("type")).collect();
+        assert_eq!(types, ["session", "user", "answer", "turn"]);
+        assert_eq!(saved.inherited, 3);
+        assert_eq!(
+            saved.header().and_then(|h| h.str("id")),
+            Some(f.id.as_str())
+        );
+        assert_eq!(saved.tokens.as_ref().map(Transcript::len), Some(10));
+        // going on in it: only its own events are written there
+        log.lock().restart();
+        let other = Log::new(
+            store.clone(),
+            cwd.clone(),
+            Source::Interactive,
+            Level::Tokens,
+        );
+        other.lock().attach(&saved).unwrap();
+        assert_eq!(other.lock().seq(), 4);
+        other.record(user("two, again"));
+        other.lock().turn(Some(&t(15)), 15);
+        let own = fs::read_to_string(f.dir.join("events.jsonl")).unwrap();
+        assert_eq!(own.lines().count(), 3, "{own}");
+        let saved = store.load(&cwd, &f.id).unwrap();
+        let seqs: Vec<i64> = saved.events.iter().filter_map(|e| e.int("seq")).collect();
+        assert_eq!(seqs, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(saved.events[4].str("text"), Some("two, again"));
+        // /fork: a fork of the fork where it is, gone on with at once
+        let (fm, seq) = {
+            let r = other.lock();
+            (r.meta().unwrap().clone(), r.seq())
+        };
+        let h = other.lock().events()[0].clone();
+        let g = store
+            .fork(
+                &fm,
+                h,
+                Parent {
+                    id: fm.id.clone(),
+                    seq,
+                    pos: 15,
+                },
+                "g",
+                Titled::User,
+                2,
+                Source::Interactive,
+                Some(&t(15)),
+                1,
+            )
+            .unwrap();
+        other.lock().go_on_in(g.clone()).unwrap();
+        other.record(user("three"));
+        drop(other);
+        let saved = store.load(&cwd, &g.id).unwrap();
+        let texts: Vec<&str> = saved
+            .events
+            .iter()
+            .filter(|e| e.str("type") == Some("user"))
+            .filter_map(|e| e.str("text"))
+            .collect();
+        assert_eq!(texts, ["one", "two, again", "three"]);
+        assert_eq!(saved.inherited, 5);
+        let (_, out) = store.export(&cwd, &g.id).unwrap();
+        assert_eq!(out.lines().count(), 7, "an export stands alone");
+
+        // deleted with forks: hidden, kept for them
+        store.delete(&cwd, &parent.id).unwrap();
+        store.delete(&cwd, &f.id).unwrap();
+        let ids: Vec<String> = store.list(&cwd, true).into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, [g.id.as_str()]);
+        assert!(parent.dir.exists() && f.dir.exists());
+        assert!(store.load(&cwd, &g.id).is_ok());
+        // the last fork gone, they go too
+        store.delete(&cwd, &g.id).unwrap();
+        assert!(!parent.dir.exists() && !f.dir.exists() && !g.dir.exists());
         let _ = fs::remove_dir_all(&root);
     }
 

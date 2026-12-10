@@ -40,7 +40,7 @@ use crate::tools::{DiffLine, Kind, Tool, clip};
 use input::Input;
 use text::{markdown, width, wrap, wrap_plain};
 
-const COMMANDS: [(&str, &str); 21] = [
+const COMMANDS: [(&str, &str); 23] = [
     ("/help", "keys and commands"),
     ("/clear", "start a new conversation"),
     (
@@ -52,6 +52,14 @@ const COMMANDS: [(&str, &str); 21] = [
         "this session: its id, title and what is saved of it; /session record full|tokens|none changes that",
     ),
     ("/rename", "name this session: /rename TITLE"),
+    (
+        "/rewind",
+        "go back to one of your messages: the conversation and the files as they were before it (esc esc)",
+    ),
+    (
+        "/fork",
+        "go on in a fork of this session, kept as it is: /fork [TITLE]",
+    ),
     (
         "/compact",
         "replace the conversation by a summary, to free context",
@@ -105,7 +113,7 @@ const MAX_SUGGESTIONS: usize = 16;
 
 const HELP_KEYS: &str = "\
 enter send · shift+enter, alt+enter, ctrl+j or \\ then enter: new line
-esc interrupt · ctrl+c interrupt, clear, or quit · ctrl+d quit
+esc interrupt · esc esc rewind · ctrl+c interrupt, clear, or quit · ctrl+d quit
 shift+tab permission mode · ctrl+t show reasoning · shift+ctrl+t cycle theme
 ctrl+o expand tool output · pgup/pgdn or the mouse wheel scroll
 drag to select and copy · double-click a word, triple-click a line
@@ -249,6 +257,13 @@ pub struct Options {
     pub pick_session: Option<bool>,
 }
 
+/// The list of the messages of the session to rewind to
+struct Rewinder {
+    list: Vec<crate::agent::Point>,
+    /// the one selected
+    at: usize,
+}
+
 /// The list of the sessions to go on with
 struct Picker {
     list: Vec<Meta>,
@@ -289,6 +304,10 @@ struct App {
     ps: Option<usize>,
     /// the list of the sessions, open
     picker: Option<Picker>,
+    /// the list of the messages to rewind to, open
+    rewinder: Option<Rewinder>,
+    /// esc was pressed with nothing to do: again soon rewinds
+    esc_armed: Option<Instant>,
     /// open it once the model is loaded, with the sessions of `-p` runs if
     /// true
     pick_session: Option<bool>,
@@ -422,6 +441,8 @@ impl App {
             procs: opts.procs,
             ps: None,
             picker: None,
+            rewinder: None,
+            esc_armed: None,
             pick_session: opts.pick_session,
             store: Store::default(),
             session: (None, String::new(), Level::Full),
@@ -751,6 +772,13 @@ impl App {
             Msg::Session { id, title, level } => {
                 self.session = (id, title, level);
             }
+            Msg::Rewinds(list) => {
+                let at = list.len().saturating_sub(1);
+                self.rewinder = Some(Rewinder { list, at });
+            }
+            Msg::Rewound(text) => {
+                self.input.set(&text);
+            }
             Msg::Permission { id, reply } => {
                 let mode = self.mode;
                 let Some((i, tool)) = self.tool(id) else {
@@ -1041,6 +1069,11 @@ impl App {
             return;
         }
 
+        if self.rewinder.is_some() {
+            self.rewinder_key(k);
+            return;
+        }
+
         match k.code {
             KeyCode::Char('p') if ctrl => self.ps = Some(0),
             KeyCode::Char('c') if ctrl => {
@@ -1066,11 +1099,18 @@ impl App {
                 }
             }
             KeyCode::Esc => {
+                let armed = self.esc_armed.take();
                 if self.busy() && self.phase != Phase::Loading {
                     self.interrupt();
                 } else if self.sel.take().is_some() {
                 } else if self.scroll > 0 {
                     self.scroll = 0;
+                } else if self.phase == Phase::Idle && self.input.is_empty() {
+                    if armed.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+                        let _ = self.cmd.send(Cmd::Rewinds);
+                    } else {
+                        self.esc_armed = Some(Instant::now());
+                    }
                 }
             }
             KeyCode::Enter if shift || alt => self.input.insert("\n"),
@@ -1248,6 +1288,101 @@ impl App {
         });
     }
 
+    /// The keys of the list of the messages to rewind to
+    fn rewinder_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(r) = &mut self.rewinder else {
+            return;
+        };
+        let last = r.list.len().saturating_sub(1);
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.rewinder = None,
+            KeyCode::Char('c') if ctrl => self.rewinder = None,
+            KeyCode::Up => r.at = r.at.saturating_sub(1),
+            KeyCode::Down => r.at = (r.at + 1).min(last),
+            KeyCode::PageUp => r.at = r.at.saturating_sub(PICK_ROWS),
+            KeyCode::PageDown => r.at = (r.at + PICK_ROWS).min(last),
+            KeyCode::Home => r.at = 0,
+            KeyCode::End => r.at = last,
+            KeyCode::Enter => {
+                let Some(p) = r.list.get(r.at) else {
+                    return;
+                };
+                let seq = p.seq;
+                self.rewinder = None;
+                if self.phase != Phase::Idle {
+                    self.notify("wait for the answer, or esc to interrupt it");
+                    return;
+                }
+                self.phase = Phase::Prompt;
+                self.busy_since = Some(Instant::now());
+                let _ = self.cmd.send(Cmd::Rewind(seq));
+            }
+            _ => {}
+        }
+    }
+
+    fn draw_rewinder(&self, f: &mut Frame, area: Rect) {
+        let Some(r) = &self.rewinder else {
+            return;
+        };
+        let block = Block::bordered()
+            .padding(ratatui::widgets::Padding::horizontal(1))
+            .border_style(themed!(self, Cyan))
+            .title(Span::styled(
+                " Rewind to before one of your messages: the conversation, and the files ",
+                themed!(self, CyanBold),
+            ));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let w = inner.width as usize;
+        let key = |k: &str| Span::styled(k.to_string(), themed!(self, CyanBold));
+        let now = session::now_ms();
+        let mut lines = Vec::new();
+        let first = r.at.saturating_sub(PICK_ROWS - 1);
+        for (i, p) in r.list.iter().enumerate().skip(first).take(PICK_ROWS) {
+            let selected = i == r.at;
+            let head = format!(
+                "{} {:>9} ",
+                if selected { "›" } else { " " },
+                session::ago(p.t, now)
+            );
+            let tail = if p.files { "" } else { " · conversation only" };
+            let room = w.saturating_sub(width(&head) + width(tail));
+            let text = clip(&session::one_line(&p.text, 500), room);
+            let pad = w.saturating_sub(width(&head) + width(&text) + width(tail));
+            lines.push(Line::from(vec![
+                Span::styled(
+                    head,
+                    if selected {
+                        themed!(self, CyanBold)
+                    } else {
+                        DIM
+                    },
+                ),
+                Span::styled(
+                    text,
+                    if selected {
+                        Style::new().add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new()
+                    },
+                ),
+                Span::raw(" ".repeat(pad)),
+                Span::styled(tail, DIM),
+            ]));
+        }
+        lines.push(Line::from(vec![
+            key("↑↓"),
+            Span::raw(" select  "),
+            key("enter"),
+            Span::raw(" rewind, the message back in the input; this session kept  "),
+            key("esc"),
+            Span::raw(" close"),
+        ]));
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
     /// The keys of the list of the sessions
     fn picker_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
@@ -1344,6 +1479,9 @@ impl App {
             }
             if m.source == session::Source::Headless {
                 tail.push_str(" · -p");
+            }
+            if m.parent.is_some() {
+                tail.push_str(" · fork");
             }
             if self.session.0.as_deref() == Some(m.id.as_str()) {
                 tail.push_str(" · this one");
@@ -1466,6 +1604,15 @@ impl App {
                 self.busy_since = Some(Instant::now());
                 let _ = self.cmd.send(Cmd::Compact);
             }
+            "/rewind" if idle => {
+                let _ = self.cmd.send(Cmd::Rewinds);
+            }
+            "/fork" if idle => {
+                let title = line[name.len()..].trim();
+                let _ = self
+                    .cmd
+                    .send(Cmd::Fork((!title.is_empty()).then(|| title.to_string())));
+            }
             "/resume" if idle => match line[name.len()..].trim() {
                 "" => self.open_picker(false),
                 id => self.resume(id.to_string()),
@@ -1494,7 +1641,7 @@ impl App {
                     let _ = self.cmd.send(Cmd::Rename(title.to_string()));
                 }
             },
-            "/clear" | "/reset" | "/new" | "/compact" | "/resume" => {
+            "/clear" | "/reset" | "/new" | "/compact" | "/resume" | "/rewind" | "/fork" => {
                 self.notify("wait for the answer, or esc to interrupt it")
             }
             "/think" | "/nothink" => {
@@ -1840,6 +1987,8 @@ impl App {
             4
         } else if let Some(p) = &self.picker {
             p.list.len().clamp(1, PICK_ROWS) as u16 + 3
+        } else if let Some(r) = &self.rewinder {
+            r.list.len().clamp(1, PICK_ROWS) as u16 + 3
         } else if let Some(procs) = &procs {
             procs.len().clamp(1, PS_ROWS) as u16 + 3
         } else {
@@ -1892,6 +2041,8 @@ impl App {
             self.draw_permission(f, input_area);
         } else if self.picker.is_some() {
             self.draw_picker(f, input_area);
+        } else if self.rewinder.is_some() {
+            self.draw_rewinder(f, input_area);
         } else if let Some(procs) = &procs {
             self.draw_ps(f, input_area, procs);
         } else {

@@ -425,11 +425,7 @@ impl Conversation for LocalChat<'_> {
         let fresh = self.chat.n_tokens() <= self.prefix.n_past();
         let transcript = self.chat.transcript();
         // the state copied out, to be put back rather than processed again
-        let mut parts = if fresh {
-            None
-        } else {
-            self.state_parts().ok()
-        };
+        let mut parts = if fresh { None } else { self.state_parts().ok() };
         let prefix = &self.prefix;
         let mut renew = |chat: &mut Chat, context: usize| -> Result<(), Error> {
             chat.opts.context = context;

@@ -9,7 +9,12 @@
 //! - `<segment>.kv`: rows records, appended at the end of each turn, from
 //!   the segment's first token (the end of the system prompt) on;
 //! - `<segment>.<tokens>.ckpt`: a checkpoint after that many tokens, one at
-//!   the end of each turn.
+//!   the end of each turn;
+//! - `<segment>.base`, in a fork: its segment starts where its parent's
+//!   segment it names has a checkpoint, and the rows before are its
+//!   parent's ([`Base`]). A segment a fork starts from is kept when its
+//!   session would delete it (a compaction, the level changed, the session
+//!   deleted), until no fork uses it.
 //!
 //! The rows of the tokens a segment starts after are in `prefixes/`, shared:
 //! a file per state id and tokens (a system prompt), its rows and, when it
@@ -54,6 +59,35 @@ pub struct Written {
     start: usize,
     /// the tokens whose rows are written
     end: usize,
+    /// of a fork's first segment
+    base: Option<Base>,
+}
+
+/// Where a fork's segment starts: the checkpoint after `pos` tokens of
+/// the segment `segment` of the session `id`, whose rows before are the
+/// fork's
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Base {
+    pub id: String,
+    pub segment: u32,
+    pub pos: usize,
+}
+
+impl Base {
+    fn read(dir: &Path, segment: u32) -> Option<Base> {
+        let text = fs::read_to_string(dir.join(format!("{segment}.base"))).ok()?;
+        let mut w = text.split_whitespace();
+        Some(Base {
+            id: w.next()?.to_string(),
+            segment: w.next()?.parse().ok()?,
+            pos: w.next()?.parse().ok()?,
+        })
+    }
+
+    /// The `state/` of the session it names, a sibling of `dir`'s
+    fn dir(&self, dir: &Path) -> Option<PathBuf> {
+        Some(dir.parent()?.parent()?.join(&self.id).join("state"))
+    }
 }
 
 impl Written {
@@ -66,19 +100,135 @@ impl Written {
         self.dir.join(format!("{}.{n}.ckpt", self.segment))
     }
 
+    /// The tokens whose state is written
+    pub fn end(&self) -> usize {
+        self.end
+    }
+
     /// The next segment, from the conversation's first `start` tokens (a
-    /// compaction): the one before deleted
+    /// compaction): the one before deleted, unless a fork uses it
     pub fn next_segment(&mut self, start: usize) {
-        remove_segment(&self.dir, self.segment);
-        self.segment += 1;
+        if !referenced(&self.dir).contains(&self.segment) {
+            remove_segment(&self.dir, self.segment);
+        }
+        self.segment = segments(&self.dir)
+            .last()
+            .map_or(self.segment + 1, |(s, _)| (s + 1).max(self.segment + 1));
         self.start = start;
         self.end = start;
+        self.base = None;
+    }
+
+    /// Where a fork of this conversation after `n` tokens starts, if it
+    /// has a checkpoint there: in this segment, or in one it starts from
+    pub fn base_at(&self, n: usize) -> Option<Base> {
+        let links = chain(&self.dir, self.segment).ok()?;
+        links.iter().find_map(|l| {
+            let id = l.dir.parent()?.file_name()?.to_string_lossy().into_owned();
+            let own = l.start <= n
+                && l.upto.is_none_or(|u| n <= u)
+                && l.dir.join(format!("{}.{n}.ckpt", l.segment)).exists();
+            match &l.base {
+                _ if own => Some(Base {
+                    id,
+                    segment: l.segment,
+                    pos: n,
+                }),
+                Some(b) if b.pos == n => Some(b.clone()),
+                _ => None,
+            }
+        })
+    }
+}
+
+/// The state of a fork of `base`, in the session `session`: from its
+/// parent's, nothing of its own yet
+pub fn start_fork(session: &Path, base: Base) -> Result<Written, String> {
+    let dir = session.join("state");
+    fs::create_dir_all(&dir).map_err(|e| io_err(&dir, e))?;
+    let path = dir.join("0.base");
+    fs::write(
+        &path,
+        format!("{} {} {}\n", base.id, base.segment, base.pos),
+    )
+    .map_err(|e| io_err(&path, e))?;
+    Ok(Written {
+        dir,
+        segment: 0,
+        start: base.pos,
+        end: base.pos,
+        base: Some(base),
+    })
+}
+
+/// A segment's part of the state of a conversation: its rows and
+/// checkpoints, up to where a fork of it starts
+struct Link {
+    /// `state/`
+    dir: PathBuf,
+    segment: u32,
+    /// its first token: its rows' start, or its base's
+    start: usize,
+    /// a fork starts there: its rows used up to it
+    upto: Option<usize>,
+    base: Option<Base>,
+}
+
+impl Link {
+    fn kv(&self) -> PathBuf {
+        self.dir.join(format!("{}.kv", self.segment))
+    }
+
+    fn checkpoint(&self, n: usize) -> PathBuf {
+        self.dir.join(format!("{}.{n}.ckpt", self.segment))
+    }
+}
+
+/// The segment `segment` of `dir`, then those it starts from, up to the
+/// first
+fn chain(dir: &Path, segment: u32) -> Result<Vec<Link>, String> {
+    let mut links: Vec<Link> = Vec::new();
+    let (mut dir, mut segment, mut upto) = (dir.to_path_buf(), segment, None);
+    loop {
+        if links.len() > 100 {
+            return Err("forks of forks, too deep".into());
+        }
+        let base = Base::read(&dir, segment);
+        let start = match (&base, index(&dir.join(format!("{segment}.kv"))).first()) {
+            (Some(b), _) => b.pos,
+            (None, Some((Peek::Rows { from, .. }, _))) => *from,
+            _ => segments(&dir)
+                .into_iter()
+                .find(|(s, _)| *s == segment)
+                .and_then(|(_, c)| c.first().copied())
+                .unwrap_or(0),
+        };
+        let next = base
+            .as_ref()
+            .map(|b| (b.dir(&dir).ok_or("a session without a directory"), b));
+        links.push(Link {
+            dir: dir.clone(),
+            segment,
+            start,
+            upto,
+            base: base.clone(),
+        });
+        let Some((d, b)) = next else {
+            return Ok(links);
+        };
+        dir = d?;
+        segment = b.segment;
+        upto = Some(b.pos);
     }
 }
 
 /// The name of the prefix file of `tokens` for state `id`
 pub fn prefix_path(prefixes: &Path, id: &str, tokens: &[TokenId]) -> PathBuf {
-    prefixes.join(format!("{:016x}{:016x}.state", fnv(id), bs::tokens_hash(tokens)))
+    prefixes.join(format!(
+        "{:016x}{:016x}.state",
+        fnv(id),
+        bs::tokens_hash(tokens)
+    ))
 }
 
 /// `n` bytes in a size: `32g`, `500m`, `1t` (powers of 1000, as sizes are
@@ -109,7 +259,12 @@ fn write_record(f: &mut impl Write, header: &[u8], data: &[u8]) -> io::Result<()
 
 /// Append the rows `from..to` of `chat` to `path`, in records of at most
 /// [`CHUNK`] tokens: the bytes written
-fn append_rows(chat: &dyn Conversation, path: &Path, from: usize, to: usize) -> Result<u64, String> {
+fn append_rows(
+    chat: &dyn Conversation,
+    path: &Path,
+    from: usize,
+    to: usize,
+) -> Result<u64, String> {
     if from >= to {
         return Ok(0);
     }
@@ -231,10 +386,13 @@ fn rows_of(path: &Path) -> impl Iterator<Item = Result<Rows, biv::Error>> + use<
 
 /// The last checkpoint of a file
 fn checkpoint_of(path: &Path) -> Option<Checkpoint> {
-    Records::open(path).ok()?.flatten().fold(None, |c, r| match r {
-        StateRecord::Checkpoint(c) => Some(c),
-        _ => c,
-    })
+    Records::open(path)
+        .ok()?
+        .flatten()
+        .fold(None, |c, r| match r {
+            StateRecord::Checkpoint(c) => Some(c),
+            _ => c,
+        })
 }
 
 /// Mark `path` used now, for the budget
@@ -247,13 +405,49 @@ fn touch(path: &Path) {
 /// Delete the files of a segment of a session's `state/`
 fn remove_segment(dir: &Path, segment: u32) {
     let kv = format!("{segment}.kv");
+    let base = format!("{segment}.base");
     let ckpt = format!("{segment}.");
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if name == kv || (name.starts_with(&ckpt) && name.ends_with(".ckpt")) {
+        if name == kv || name == base || (name.starts_with(&ckpt) && name.ends_with(".ckpt")) {
             let _ = fs::remove_file(e.path());
         }
     }
+}
+
+/// The segments of the session of `dir` (its `state/`) that forks start
+/// from
+fn referenced(dir: &Path) -> Vec<u32> {
+    let (Some(session), Some(project)) = (dir.parent(), dir.parent().and_then(Path::parent)) else {
+        return Vec::new();
+    };
+    let id = session.file_name().unwrap_or_default().to_string_lossy();
+    let mut used = Vec::new();
+    for e in fs::read_dir(project).into_iter().flatten().flatten() {
+        let state = e.path().join("state");
+        for (seg, _) in segments(&state) {
+            if let Some(b) = Base::read(&state, seg)
+                && b.id == id
+            {
+                used.push(b.segment);
+            }
+        }
+    }
+    used
+}
+
+/// Delete the model's state of the session in `session`, but the segments
+/// forks start from
+pub fn drop_state(session: &Path) {
+    let dir = session.join("state");
+    let used = referenced(&dir);
+    for (seg, _) in segments(&dir) {
+        if !used.contains(&seg) {
+            remove_segment(&dir, seg);
+        }
+    }
+    // gone if empty
+    let _ = fs::remove_dir(&dir);
 }
 
 /// The segments of a session's `state/`, and of each its checkpoints'
@@ -266,7 +460,9 @@ fn segments(dir: &Path) -> Vec<(u32, Vec<usize>)> {
         let (Some(seg), Some(second)) = (parts.next(), parts.next()) else {
             continue;
         };
-        let Ok(seg) = seg.parse::<u32>() else { continue };
+        let Ok(seg) = seg.parse::<u32>() else {
+            continue;
+        };
         let i = match segs.iter().position(|(s, _)| *s == seg) {
             Some(i) => i,
             None => {
@@ -305,8 +501,33 @@ pub fn load_prefix(chat: &mut dyn Conversation, prefixes: &Path) -> bool {
         pending: 0,
         generated: Vec::new(),
     };
+    let ok = chat.restore_state(&t, &mut rows_of(&path), cp).is_ok();
+    if ok {
+        touch(&path);
+    }
+    ok
+}
+
+/// Put back in `chat` the conversation `transcript` from the state of its
+/// system prompt in `prefixes`, if it starts with this conversation's: the
+/// rest is processed. Whether it could.
+pub fn restore_from_prefix(
+    chat: &mut dyn Conversation,
+    prefixes: &Path,
+    transcript: &Transcript,
+) -> bool {
+    let (Some(id), Ok(opening)) = (chat.state_id(), chat.opening_tokens()) else {
+        return false;
+    };
+    if !transcript.split().0.starts_with(&opening) {
+        return false;
+    }
+    let path = prefix_path(prefixes, &id, &opening);
+    let Some(cp) = checkpoint_of(&path) else {
+        return false;
+    };
     let ok = chat
-        .restore_state(&t, &mut rows_of(&path), cp)
+        .restore_state(transcript, &mut rows_of(&path), cp)
         .is_ok();
     if ok {
         touch(&path);
@@ -345,24 +566,33 @@ pub fn save(
     };
     let n = chat.n_past();
     let t = chat.transcript().ok_or("no tokens")?;
-    // a new segment, or one the conversation went back from: written again
+    // a new segment, or one the conversation went back from: written again,
+    // what forks don't use deleted
     if w.as_ref().is_none_or(|w| w.end > n) {
+        drop_state(session);
         let dir = session.join("state");
         fs::create_dir_all(&dir).map_err(|e| io_err(&dir, e))?;
-        let segment = w.as_ref().map_or(0, |w| w.segment);
-        remove_segment(&dir, segment);
+        let segment = segments(&dir).last().map_or(0, |(s, _)| s + 1);
         let start = chat.n_system().min(n);
         *w = Some(Written {
             dir,
             segment,
             start,
             end: start,
+            base: None,
         });
     }
     let w = w.as_mut().expect("made above");
     let mut bytes = 0;
-    // the rows before the segment's, shared, if no conversation wrote them
-    if w.start > 0 && w.end == w.start {
+    if w.base.is_some() {
+        // its parent's rows are used: by recency, as its own
+        if let Ok(links) = chain(&w.dir, w.segment) {
+            for l in links.iter().skip(1) {
+                touch(&l.kv());
+            }
+        }
+    } else if w.start > 0 && w.end == w.start {
+        // the rows before the segment's, shared, if no conversation wrote them
         let path = prefix_path(prefixes, &id, &t.tokens[..w.start]);
         if !path.exists() {
             fs::create_dir_all(prefixes).map_err(|e| io_err(prefixes, e))?;
@@ -374,93 +604,125 @@ pub fn save(
     }
     bytes += append_rows(chat, &w.kv(), w.end, n)?;
     w.end = n;
-    let cp = chat.checkpoint().map_err(|e| e.to_string())?;
-    bytes += write_whole(&w.checkpoint(n), &[(cp.header(), cp.data())])?;
+    // a fork's first checkpoint is its parent's
+    let theirs = w.base.as_ref().is_some_and(|b| b.pos == n);
+    if !theirs && !w.checkpoint(n).exists() {
+        let cp = chat.checkpoint().map_err(|e| e.to_string())?;
+        bytes += write_whole(&w.checkpoint(n), &[(cp.header(), cp.data())])?;
+    }
     Ok(bytes)
 }
 
 /// Put back in `chat` the conversation `transcript` of the session in
 /// `session`, from its state: its last segment, up to its last checkpoint
-/// within the tokens processed, after the rows of `prefixes` its segment
-/// starts after (processed when they are gone). The state as written, then;
-/// an error when there is none to use or it is refused, and the
-/// conversation is then empty or as it was.
+/// within the tokens processed, after the rows its segment starts after:
+/// those of `prefixes` (processed when they are gone), or for a fork its
+/// parent's. The state as written, then; an error when there is none to
+/// use or it is refused, and the conversation is then empty or as it was.
 pub fn restore(
     chat: &mut dyn Conversation,
     session: &Path,
     prefixes: &Path,
     transcript: &Transcript,
 ) -> Result<Written, String> {
-    let id = chat.state_id().ok_or("this model's state can't be read back here")?;
+    let id = chat
+        .state_id()
+        .ok_or("this model's state can't be read back here")?;
     let dir = session.join("state");
-    let (segment, checkpoints) = segments(&dir)
-        .pop()
-        .ok_or("no saved state")?;
-    let w = Written {
-        dir: dir.clone(),
-        segment,
-        start: 0,
-        end: 0,
-    };
+    let (segment, checkpoints) = segments(&dir).pop().ok_or("no saved state")?;
+    let links = chain(&dir, segment)?;
+    let leaf = &links[0];
     let processed = transcript.split().0.len();
-    let index = index(&w.kv());
-    // the segment's rows, whole from its start
-    let start = match index.first() {
-        Some((Peek::Rows { from, .. }, _)) => *from,
-        _ => checkpoints.first().copied().unwrap_or(0),
-    };
-    let mut reach = vec![(start, 0u64)];
-    for (peek, end) in &index {
-        match peek {
-            Peek::Rows { from, to } if *from == reach.last().expect("start").0 => {
-                reach.push((*to, *end))
+    // the rows, contiguous from the first segment's start: where each of
+    // the segment's own ends in its file
+    let root = links.last().expect("one at least");
+    let mut at = root.start;
+    let mut reach = Vec::new();
+    for (i, l) in links.iter().enumerate().rev() {
+        if i == 0 {
+            reach.push((at, 0u64));
+        }
+        for (peek, end) in index(&l.kv()) {
+            match peek {
+                Peek::Rows { from, to } if from == at && l.upto.is_none_or(|u| to <= u) => {
+                    at = to;
+                    if i == 0 {
+                        reach.push((to, end));
+                    }
+                }
+                _ => break,
             }
-            _ => break,
+        }
+        if l.upto.is_some_and(|u| at != u) {
+            return Err("the state of the session it was forked from is gone".into());
         }
     }
-    // the last checkpoint the rows reach, within the tokens processed
-    let (n, cut) = checkpoints
+    // the last checkpoint they reach, within the tokens processed: the
+    // segment's own, or the one its fork starts from
+    let theirs = leaf
+        .base
+        .as_ref()
+        .map(|b| (b.pos, links[1].checkpoint(b.pos)));
+    let (n, cut, path) = checkpoints
         .iter()
-        .rev()
-        .filter(|&&c| c <= processed)
-        .find_map(|&c| reach.iter().find(|(to, _)| *to == c).map(|&(_, at)| (c, at)))
+        .map(|&c| (c, leaf.checkpoint(c)))
+        .chain(theirs)
+        .filter(|(c, _)| *c <= processed)
+        .filter_map(|(c, p)| {
+            let cut = reach.iter().find(|(to, _)| *to == c)?.1;
+            Some((c, cut, p))
+        })
+        .max_by_key(|(c, ..)| *c)
         .ok_or("no checkpoint the saved rows reach")?;
-    let cp = checkpoint_of(&w.checkpoint(n)).ok_or("its checkpoint can't be read")?;
-    if start > 0 && start > transcript.tokens.len() {
+    let cp = checkpoint_of(&path).ok_or("its checkpoint can't be read")?;
+    if root.start > transcript.tokens.len() {
         return Err("a segment past the conversation".into());
     }
-    let prefix = prefix_path(prefixes, &id, &transcript.tokens[..start]);
+    let prefix = prefix_path(prefixes, &id, &transcript.tokens[..root.start]);
+    let mut files: Vec<(PathBuf, usize)> = links
+        .iter()
+        .rev()
+        .map(|l| (l.kv(), l.upto.unwrap_or(n)))
+        .collect();
+    let first = root.start;
     let mut rows = rows_of(&prefix)
-        .take_while(move |r| r.as_ref().map_or(true, |r| r.to() <= start))
-        .chain(rows_of(&w.kv()).take_while(move |r| {
-            r.as_ref().map_or(true, |r| r.from() < n)
+        .take_while(move |r| r.as_ref().map_or(true, |r| r.to() <= first))
+        .chain(files.drain(..).flat_map(|(kv, upto)| {
+            rows_of(&kv).take_while(move |r| r.as_ref().map_or(true, |r| r.from() < upto))
         }));
     chat.restore_state(transcript, &mut rows, cp)
         .map_err(|e| e.to_string())?;
     // what was written after the checkpoint goes: the next turn writes it again
-    if let Ok(f) = OpenOptions::new().write(true).open(w.kv()) {
+    if let Ok(f) = OpenOptions::new().write(true).open(leaf.kv()) {
         let _ = f.set_len(cut);
         let _ = f.set_modified(SystemTime::now());
     }
     for c in checkpoints.into_iter().filter(|&c| c > n) {
-        let _ = fs::remove_file(w.checkpoint(c));
+        let _ = fs::remove_file(leaf.checkpoint(c));
     }
-    touch(&w.checkpoint(n));
-    if start > 0 {
+    touch(&path);
+    for l in links.iter().skip(1) {
+        touch(&l.kv());
+    }
+    if root.start > 0 {
         touch(&prefix);
     }
     Ok(Written {
-        start,
+        dir,
+        segment,
+        start: leaf.start,
         end: n,
-        ..w
+        base: leaf.base.clone(),
     })
 }
 
-/// Whether the session in `session` has state to go on from
+/// Whether the session in `session` has state to go on from: checkpoints,
+/// or a fork's parent's
 pub fn has_state(session: &Path) -> bool {
-    segments(&session.join("state"))
+    let dir = session.join("state");
+    segments(&dir)
         .last()
-        .is_some_and(|(_, c)| !c.is_empty())
+        .is_some_and(|(s, c)| !c.is_empty() || Base::read(&dir, *s).is_some())
 }
 
 /// What the budget weighs: a segment of a session, or a prefix
@@ -523,22 +785,24 @@ pub fn total(sessions: &Path, prefixes: &Path) -> u64 {
 }
 
 /// Keep the state under `budget` bytes: the least recently used units go
-/// first, but not the segment of `keep` (the conversation going on). The
-/// bytes deleted.
+/// first, but not the segment of `keep` (the conversation going on), nor
+/// those it starts from. The bytes deleted.
 pub fn trim(sessions: &Path, prefixes: &Path, budget: u64, keep: Option<&Written>) -> u64 {
     let mut units = units(sessions, prefixes);
     let mut total: u64 = units.iter().map(|u| u.bytes).sum();
     if total <= budget {
         return 0;
     }
-    let kept = keep.map(|w| w.kv());
+    let kept: Vec<PathBuf> = keep.map_or_else(Vec::new, |w| {
+        chain(&w.dir, w.segment).map_or_else(|_| vec![w.kv()], |c| c.iter().map(Link::kv).collect())
+    });
     units.sort_by_key(|u| u.used);
     let mut freed = 0;
     for u in units {
         if total <= budget {
             break;
         }
-        if kept.as_ref().is_some_and(|k| {
+        if kept.iter().any(|k| {
             u.files
                 .iter()
                 .any(|f| f.parent() == k.parent() && same_segment(f, k))
@@ -607,10 +871,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         write(b.join("0.kv"), 200);
         write(b.join("0.7.ckpt"), 10);
-        assert_eq!(
-            segments(&a),
-            vec![(0, vec![40, 90]), (1, vec![12])]
-        );
+        assert_eq!(segments(&a), vec![(0, vec![40, 90]), (1, vec![12])]);
         assert!(has_state(a.parent().unwrap()));
         assert_eq!(total(&sessions, &prefixes), 420);
         // under budget: nothing goes
@@ -621,6 +882,7 @@ mod tests {
             segment: 0,
             start: 0,
             end: 90,
+            base: None,
         };
         let freed = trim(&sessions, &prefixes, 330, Some(&keep));
         assert!(a.join("0.kv").exists());
@@ -632,6 +894,59 @@ mod tests {
         w.next_segment(5);
         assert!(!a.join("0.kv").exists() && !a.join("0.40.ckpt").exists());
         assert_eq!((w.segment, w.start, w.end), (1, 5, 5));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn forks_keep_their_base() {
+        let root = scratch("forks");
+        let project = root.join("sessions/p-1");
+        let a = project.join("a").join("state");
+        fs::create_dir_all(&a).unwrap();
+        for f in ["0.kv", "0.10.ckpt", "0.20.ckpt"] {
+            fs::write(a.join(f), b"x").unwrap();
+        }
+        let wa = Written {
+            dir: a.clone(),
+            segment: 0,
+            start: 10,
+            end: 20,
+            base: None,
+        };
+        assert_eq!(wa.base_at(15), None, "no checkpoint there");
+        let base = wa.base_at(20).unwrap();
+        assert_eq!(
+            base,
+            Base {
+                id: "a".into(),
+                segment: 0,
+                pos: 20
+            }
+        );
+        // b, a fork of a at 20
+        let wb = start_fork(&project.join("b"), base.clone()).unwrap();
+        assert!(has_state(&project.join("b")));
+        assert_eq!((wb.start, wb.end), (20, 20));
+        assert_eq!(
+            wb.base_at(20),
+            Some(base.clone()),
+            "its parent's checkpoint"
+        );
+        fs::write(wb.dir.join("0.30.ckpt"), b"x").unwrap();
+        assert_eq!(wb.base_at(30).map(|b| b.id), Some("b".into()));
+        assert_eq!(wb.base_at(10).map(|b| b.id), Some("a".into()), "further up");
+        // a's segment is kept while b starts from it
+        assert_eq!(referenced(&a), vec![0]);
+        let mut w = wa.clone();
+        w.next_segment(3);
+        assert!(a.join("0.kv").exists() && w.segment == 1);
+        drop_state(&project.join("a"));
+        assert!(a.join("0.20.ckpt").exists());
+        // and goes when b's state does
+        drop_state(&project.join("b"));
+        assert!(referenced(&a).is_empty());
+        drop_state(&project.join("a"));
+        assert!(!a.exists());
         let _ = fs::remove_dir_all(&root);
     }
 }
