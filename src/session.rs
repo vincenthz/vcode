@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use biv::chat::{Answer, Message, ToolCall};
 use biv::transcript::{TokenEncoding, Transcript};
 
 use crate::agent::Msg;
@@ -949,6 +950,15 @@ impl Recorder {
                     .filter(|t| !t.trim().is_empty())
                     .map(str::to_string);
             }
+            // rebuilt for another model, which goes on with it
+            Some("model") => {
+                if let (Some(m), Some(spec)) = (&mut self.meta, ev.str("spec")) {
+                    m.model = spec.to_string();
+                }
+                self.push(ev);
+                self.write_meta();
+                return;
+            }
             _ => {}
         }
         self.push(ev);
@@ -1443,6 +1453,129 @@ fn replay_one(ev: &Value, task: Option<usize>, out: &mut Vec<Msg>) {
     }
 }
 
+/// The model of the conversation at the end of `events`, its spec and
+/// vocabulary: the last rebuild's (a `model` event), else the header's.
+/// No vocabulary when it ran on a vcode server.
+pub fn model_of(events: &[Value]) -> (Option<&str>, Option<&str>) {
+    let m = events
+        .iter()
+        .rev()
+        .find(|e| e.str("type") == Some("model"))
+        .or_else(|| events.first().and_then(|h| h.get("model")));
+    (
+        m.and_then(|m| m.str("spec")),
+        m.and_then(|m| m.str("vocab")),
+    )
+}
+
+/// The hash of the system prompt of the conversation at the end of
+/// `events`: the last rebuild's, else the header's
+pub fn system_of(events: &[Value]) -> Option<&str> {
+    events
+        .iter()
+        .rev()
+        .find(|e| e.str("type") == Some("model"))
+        .or_else(|| events.first())
+        .and_then(|e| e.str("system"))
+}
+
+/// The conversation of `events` as messages, to write it again for another
+/// model: from the last compaction on, the user's messages with the texts
+/// that went with them, the results of the calls, the answers. A message
+/// without its answer (it failed, or vcode ended before the answer was
+/// recorded) is left out, as the model never had it but for its prompt.
+pub fn messages(events: &[Value]) -> Vec<Message> {
+    let mut out = Vec::new();
+    // the texts to go with the next message, as the agent keeps them
+    let mut carry: Vec<String> = Vec::new();
+    let mut asked = None;
+    for e in events {
+        match e.str("type") {
+            Some("compact") => {
+                out.clear();
+                asked = None;
+            }
+            Some("carry") => {
+                let t = e.str("text").unwrap_or("").to_string();
+                if e.bool("first") == Some(true) {
+                    carry.insert(0, t);
+                } else {
+                    carry.push(t);
+                }
+            }
+            Some("user") => {
+                let text = e.str("text").unwrap_or("");
+                let text = if carry.is_empty() {
+                    text.to_string()
+                } else {
+                    format!("{}\n\n{text}", carry.join("\n\n"))
+                };
+                carry.clear();
+                asked = Some(Message::User(text));
+            }
+            Some("results") => {
+                let texts = e.get("texts").map_or(&[][..], Value::as_arr);
+                let texts = texts
+                    .iter()
+                    .map(|t| t.as_str().unwrap_or("").to_string())
+                    .collect();
+                asked = Some(Message::Results(texts));
+            }
+            Some("answer") => {
+                let Some(m) = asked.take() else {
+                    continue;
+                };
+                let s = |k| e.str(k).unwrap_or("").to_string();
+                let calls = e.get("calls").map_or(&[][..], Value::as_arr);
+                let calls = calls
+                    .iter()
+                    .map(|c| ToolCall {
+                        name: c.str("name").unwrap_or("").to_string(),
+                        arguments: match c.get("args") {
+                            Some(Value::Obj(args)) => args
+                                .iter()
+                                .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
+                                .collect(),
+                            _ => Vec::new(),
+                        },
+                    })
+                    .collect();
+                out.push(m);
+                out.push(Message::Answer(Answer {
+                    reasoning: s("thinking"),
+                    text: s("text"),
+                    calls,
+                }));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The texts of `messages`, to count their tokens
+pub fn message_texts(messages: &[Message]) -> Vec<&str> {
+    let mut texts = Vec::new();
+    for m in messages {
+        match m {
+            Message::User(t) => texts.push(t.as_str()),
+            Message::Results(r) => texts.extend(r.iter().map(String::as_str)),
+            Message::Answer(a) => {
+                texts.extend([a.reasoning.as_str(), a.text.as_str()]);
+                for c in &a.calls {
+                    texts.push(&c.name);
+                    texts.extend(
+                        c.arguments
+                            .iter()
+                            .flat_map(|(k, v)| [k.as_str(), v.as_str()]),
+                    );
+                }
+            }
+        }
+    }
+    texts
+}
+
 /// The carry of a conversation resumed: the texts recorded to go with its
 /// next message, those of a compaction first
 pub fn pending_carry(events: &[Value]) -> Vec<String> {
@@ -1485,6 +1618,61 @@ pub fn last_settings(events: &[Value]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn messages_from_events() {
+        let ev = |j: &str| json::parse(j).unwrap();
+        let events: Vec<Value> = [
+            r#"{"type":"session","model":{"spec":"a","vocab":"v1"},"system":"s1"}"#,
+            r#"{"type":"user","text":"gone"}"#,
+            r#"{"type":"answer","text":"gone too"}"#,
+            r#"{"type":"carry","text":"pending"}"#,
+            r#"{"type":"compact","summary":"S"}"#,
+            r#"{"type":"carry","text":"summary","first":true}"#,
+            r#"{"type":"user","text":"one"}"#,
+            r#"{"type":"answer","thinking":"hm","calls":[{"name":"read","args":{"path":"a.rs"}}]}"#,
+            r#"{"type":"results","texts":["full"]}"#,
+            r#"{"type":"results","texts":["no room"]}"#,
+            r#"{"type":"answer","text":"done","interrupted":true}"#,
+            r#"{"type":"task","event":{"type":"answer","text":"sub"}}"#,
+            r#"{"type":"user","text":"failed"}"#,
+            r#"{"type":"model","spec":"b","vocab":"v2","system":"s2"}"#,
+            r#"{"type":"user","text":"two"}"#,
+            r#"{"type":"answer","text":"2"}"#,
+            r#"{"type":"user","text":"cut"}"#,
+        ]
+        .into_iter()
+        .map(ev)
+        .collect();
+        let text = |t: &str| {
+            Message::Answer(Answer {
+                text: t.into(),
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            messages(&events),
+            [
+                Message::User("summary\n\npending\n\none".into()),
+                Message::Answer(Answer {
+                    reasoning: "hm".into(),
+                    text: String::new(),
+                    calls: vec![ToolCall {
+                        name: "read".into(),
+                        arguments: vec![("path".into(), "a.rs".into())],
+                    }],
+                }),
+                Message::Results(vec!["no room".into()]),
+                text("done"),
+                Message::User("two".into()),
+                text("2"),
+            ]
+        );
+        assert_eq!(model_of(&events), (Some("b"), Some("v2")));
+        assert_eq!(model_of(&events[..13]), (Some("a"), Some("v1")));
+        assert_eq!(system_of(&events), Some("s2"));
+        assert_eq!(system_of(&events[..13]), Some("s1"));
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("vcode-session-{name}-{}", std::process::id()));

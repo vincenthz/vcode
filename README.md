@@ -307,9 +307,14 @@ while running. The transcript is shown again and the model's state read
 back: a session of 77k tokens resumes in 0.7 s with the 35B-A3B, where
 processing its tokens again takes 3 minutes (which happens when its state is
 gone, or was made by another model file or backend; it is then written
-again). A session is resumed with its model (unless `-m` names another one
-with the same vocabulary), its context size and its reasoning setting, and is
-open in one vcode at a time.
+again). A session is resumed with its model, its context size and its
+reasoning setting, and is open in one vcode at a time. With another model
+(`-m`, or `/resume` from a vcode running another one) whose vocabulary
+differs, its conversation is written again from its events, as that model's
+chat template writes it, then processed; that model goes on with it from
+then on. Only what the model was given is written again: since the last
+compaction, the messages and what went with them, the answers (their
+reasoning when thinking is on) and calls, and the calls' results.
 
 The state is big, ~22 KB a token with the 35B-A3B and ~68 KB with the 27B
 (1.7 GB for those 77k tokens), so all of it is kept under a budget, 32 GB by

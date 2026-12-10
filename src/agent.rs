@@ -30,7 +30,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use biv::batch::{self, BatchOptions};
-use biv::chat::{ChatOptions, Event, ReasoningEffort, ToolCall, TurnStats};
+use biv::chat::{ChatOptions, Event, Message, ReasoningEffort, ToolCall, TurnStats};
 use biv::engine::Engine;
 use biv::model::Model;
 use biv::sampler::SamplerConfig;
@@ -304,6 +304,8 @@ const COMPACT_AT: f64 = 0.8;
 const COMPACT_ROOM: usize = 2560;
 /// Tokens of the template around a tool result
 const RESULT_OVERHEAD: usize = 8;
+/// And of a message written again, its template's around its text
+const MESSAGE_OVERHEAD: usize = 16;
 /// Characters of a result clipped to fit the context, below which it is
 /// left out instead
 const MIN_CLIPPED: usize = 400;
@@ -2509,8 +2511,10 @@ impl Agent<'_> {
                 Some("snapshot") if e.get("why").is_none() => {
                     snap = e.str("place").map(str::to_string)
                 }
+                // without its place in the tokens (before rewinds were), the
+                // conversation is written again from the events
                 Some("user") => {
-                    if let (Some(seq), Some(_)) = (e.int("seq"), e.usize("pos")) {
+                    if let Some(seq) = e.int("seq") {
                         points.push(Point {
                             seq,
                             text: e.str("shown").or(e.str("text")).unwrap_or("").to_string(),
@@ -2547,35 +2551,38 @@ impl Agent<'_> {
             return fail(&self.worker, "no such message".into());
         };
         let ev = events[i].clone();
-        let (Some(pos), Some(segment)) = (ev.usize("pos"), ev.usize("segment")) else {
-            return fail(&self.worker, "that message predates rewinds".into());
-        };
-        let pending = ev.usize("pending").unwrap_or(0);
-        let generated = ev.usize("generated").unwrap_or(0);
-        // the conversation then
-        let whole = if segment == self.segment {
-            self.chat.transcript()
-        } else {
-            session::segment_tokens(&meta.dir, segment)
-        };
-        let Some(whole) = whole
-            .filter(|t| pos <= t.tokens.len() && generated <= t.generated.len() && pending <= pos)
-        else {
-            return fail(
-                &self.worker,
-                "the conversation before that message isn't saved".into(),
-            );
-        };
-        let then = Transcript {
-            tokens: whole.tokens[..pos].to_vec(),
-            pending,
-            generated: whole.generated[..generated].to_vec(),
+        // the conversation then, its tokens if they are this model's and
+        // saved: else the fork's conversation is written again from its
+        // events, once resumed
+        let same = session::model_of(&events[..i]).1 == self.vocab.as_deref();
+        let at = ev.usize("pos").zip(ev.usize("segment")).filter(|_| same);
+        let then = at.and_then(|(pos, segment)| {
+            let pending = ev.usize("pending").unwrap_or(0);
+            let generated = ev.usize("generated").unwrap_or(0);
+            let whole = if segment == self.segment {
+                self.chat.transcript()
+            } else {
+                session::segment_tokens(&meta.dir, segment)
+            }
+            .filter(|t| {
+                pos <= t.tokens.len() && generated <= t.generated.len() && pending <= pos
+            })?;
+            Some(Transcript {
+                tokens: whole.tokens[..pos].to_vec(),
+                pending,
+                generated: whole.generated[..generated].to_vec(),
+            })
+        });
+        let (pos, segment) = match (&then, at) {
+            (Some(_), Some(a)) => a,
+            _ => (0, self.segment),
         };
         // its model's state, from this session's
-        let base = if segment == self.segment && meta.level == Level::Full {
-            self.state.as_ref().and_then(|w| w.base_at(pos - pending))
-        } else {
-            None
+        let base = match &then {
+            Some(t) if segment == self.segment && meta.level == Level::Full => {
+                self.state.as_ref().and_then(|w| w.base_at(pos - t.pending))
+            }
+            _ => None,
         };
         let turns = events[..i]
             .iter()
@@ -2594,7 +2601,7 @@ impl Agent<'_> {
             meta.titled,
             turns,
             source,
-            Some(&then),
+            then.as_ref(),
             segment,
         ) {
             Ok(f) => f,
@@ -2818,6 +2825,60 @@ impl Agent<'_> {
     /// its settings back (but those `given` on the command line), its
     /// conversation processed again. The session going on is kept, as
     /// saved.
+    /// The conversation of session `id`, made with `spec` (`other`, its
+    /// tokens this model's no more) or without tokens, written for this
+    /// model from its `messages` and processed: what it is saved as from
+    /// now on. Cleared if that fails.
+    fn rewrite(
+        &mut self,
+        id: &str,
+        spec: &str,
+        other: bool,
+        messages: &[Message],
+        dir: &std::path::Path,
+    ) {
+        let tx = self.worker.tx.clone();
+        let _ = tx.send(Msg::Info(format!(
+            "session {id}{}: its {} messages written again for this model",
+            if other {
+                format!(" was made with {spec}")
+            } else {
+                " has no tokens".into()
+            },
+            messages.len()
+        )));
+        let _ = tx.send(Msg::Status(format!(
+            "writing the conversation of session {id} for this model"
+        )));
+        let t = Instant::now();
+        let written = self.chat.write(messages);
+        let _ = tx.send(Msg::Status(String::new()));
+        match written {
+            Ok(n) => {
+                let _ = tx.send(Msg::Info(format!(
+                    "session {id} resumed in {:.1}s, its conversation written again ({n} tokens)",
+                    t.elapsed().as_secs_f64()
+                )));
+                // rewinds before here write the conversation again too
+                self.worker.record(obj([
+                    ("type", "model".into()),
+                    ("spec", self.model_spec.as_str().into()),
+                    ("name", self.model_name.as_str().into()),
+                    ("vocab", self.vocab.clone().into()),
+                    ("system", system_hash(self.chat.opts()).into()),
+                ]));
+                crate::state::drop_state(dir);
+                self.save_tokens();
+            }
+            Err(e) => {
+                self.clear();
+                self.worker.send(Msg::Error(format!(
+                    "session {id}: its conversation can't be written for this model ({e}); it starts over"
+                )));
+            }
+        }
+    }
+
     fn resume(&mut self, query: &str, given: Given) {
         let fail = |w: &Worker, e: String| w.send(Msg::Error(e));
         let (store, cwd, headless) = {
@@ -2841,37 +2902,32 @@ impl Agent<'_> {
         let Some(header) = saved.header() else {
             return fail(&self.worker, format!("session {id}: no header"));
         };
-        let model = header.get("model");
-        let spec = model
-            .and_then(|m| m.str("spec"))
-            .unwrap_or(&saved.meta.model)
-            .to_string();
-        match (&self.vocab, model.and_then(|m| m.str("vocab"))) {
-            (Some(a), Some(b)) if a == b => {}
-            (None, _) => {
-                return fail(
-                    &self.worker,
-                    format!(
-                        "session {id}: going on with it needs the model here, not on a vcode server (--compute local)"
-                    ),
-                );
-            }
-            _ => {
-                return fail(
-                    &self.worker,
-                    format!(
-                        "session {id} was made with {spec}, whose tokens this model doesn't read: start vcode with -m {spec} to go on with it"
-                    ),
-                );
-            }
-        }
-        let Some(tokens) = saved.tokens.as_ref() else {
+        let (spec, vocab_then) = session::model_of(&saved.events);
+        let spec = spec.unwrap_or(&saved.meta.model).to_string();
+        let Some(vocab) = self.vocab.clone() else {
             return fail(
                 &self.worker,
                 format!(
-                    "session {id} has no tokens to go on from (its model ran on a vcode server)"
+                    "session {id}: going on with it needs the model here, not on a vcode server (--compute local)"
                 ),
             );
+        };
+        // another model's tokens, or none (its model ran on a vcode server):
+        // its conversation written again for this one, from its events
+        let other = vocab_then != Some(vocab.as_str());
+        let tokens = saved.tokens.as_ref().filter(|_| !other);
+        let messages = match tokens {
+            Some(_) => Vec::new(),
+            None => session::messages(&saved.events),
+        };
+        let n = match tokens {
+            Some(t) => t.len(),
+            None => {
+                let texts = session::message_texts(&messages);
+                self.chat.n_system()
+                    + self.chat.count(&texts).into_iter().sum::<usize>()
+                    + messages.len() * MESSAGE_OVERHEAD
+            }
         };
         let s = session::last_settings(&saved.events);
         let pilot = match s.bool("pilot") {
@@ -2895,16 +2951,13 @@ impl Agent<'_> {
         .min(self.max_context);
         // room for the conversation, and an answer: a --ctx too small
         // compacts it, once resumed in one large enough
-        let needed = tokens.len() + reserve(self.chat.opts());
+        let needed = n + reserve(self.chat.opts());
         let shrink = (given.context && context < needed).then_some(context);
         if context < needed {
             if needed > self.max_context {
                 return fail(
                     &self.worker,
-                    format!(
-                        "session {id} ({} tokens) doesn't fit in the model's context",
-                        tokens.len()
-                    ),
+                    format!("session {id} ({n} tokens) doesn't fit in the model's context"),
                 );
             }
             context = needed.next_multiple_of(1024).min(self.max_context);
@@ -2960,14 +3013,21 @@ impl Agent<'_> {
         }
         self.session_shown();
 
-        // read back, or processed again
-        let n = tokens.len();
+        // read back, processed again, or written again
         let t = Instant::now();
         self.state = None;
         self.state_failed = false;
         let dir = saved.meta.dir.clone();
         let mut read = false;
-        if saved.meta.level == Level::Full && crate::state::has_state(&dir) {
+        if tokens.is_none() {
+            // what it was made with goes
+            read = true;
+            self.rewrite(&id, &spec, other, &messages, &dir);
+        }
+        if let Some(tokens) = tokens
+            && saved.meta.level == Level::Full
+            && crate::state::has_state(&dir)
+        {
             let _ = tx.send(Msg::Status(format!(
                 "reading back the state of session {id}"
             )));
@@ -2993,7 +3053,7 @@ impl Agent<'_> {
             }
             let _ = tx.send(Msg::Status(String::new()));
         }
-        if !read {
+        if let Some(tokens) = tokens.filter(|_| !read) {
             let _ = tx.send(Msg::Info(format!(
                 "session {id}: processing its {n} tokens again"
             )));
@@ -3060,12 +3120,26 @@ impl Agent<'_> {
         if let Some(n) = last_id {
             self.worker.ids.fetch_max(n + 1, Ordering::Relaxed);
         }
-        // the system prompt is the session's, as it was then
-        if header.str("system") != Some(system_hash(self.chat.opts()).as_str()) {
-            let then = header
-                .int("t")
-                .map_or_else(|| "an earlier day".into(), |t| session::date(t as u64));
-            let now = session::date(session::now_ms());
+        // the system prompt is the session's, as it was then, or the
+        // conversation was written again with this one
+        let then = header
+            .int("t")
+            .map_or_else(|| "an earlier day".into(), |t| session::date(t as u64));
+        let now = session::date(session::now_ms());
+        let rewritten = tokens.is_none();
+        if rewritten {
+            self.add_carry(
+                format!(
+                    "(Note from the system: this conversation started on {then} UTC{}, and goes on now, \
+                     on {now} UTC, with you. The project may have changed since, such as its files, \
+                     its git branch or its instructions.)",
+                    if other { ", with another model" } else { "" }
+                ),
+                None,
+                false,
+            );
+        } else if session::system_of(&saved.events) != Some(system_hash(self.chat.opts()).as_str())
+        {
             self.add_carry(
                 format!(
                     "(Note from the system: this conversation started on {then} UTC, and goes on now, \

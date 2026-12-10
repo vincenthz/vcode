@@ -145,6 +145,7 @@ One JSON object per line, each with `seq` (from 0, one more each line) and
 | `turn` | the end of a turn: the conversation's tokens then (what `tokens.bivt` and the state are written up to), interrupted or not |
 | `task` | a subagent's events, nested: `{"type":"task","call":7,"event":{…}}` |
 | `compact` | the conversation replaced by a summary: a new segment starts |
+| `model` | the conversation written again for another model (`spec`, `name`, `vocab`, `system`), which goes on with it |
 | `settings` | pilot mode, thinking, effort, context sizes, the level, changed |
 | `snapshot` | the files' tree in the shadow repository, before a user message |
 | `checkpoint` | the recurrent states were saved after `pos` tokens |
@@ -545,7 +546,7 @@ the one before is kept.
   rewind cuts the tokens at. A compaction writes the conversation it ends
   as `tokens.<segment>.bivt`, and a compaction that fails (cleared) is a
   `compact` event too, without a summary. Messages of sessions from before
-  stage 3 have none: they aren't listed for rewinds.
+  stage 3 have none: they weren't listed for rewinds until stage 4.
 - **Rewinds** list the session's messages (a fork's parent's included) in
   the interface's bottom panel, the last selected; enter rewinds. The
   conversation then is the current one cut at `pos` (or, before a
@@ -599,6 +600,52 @@ the one before is kept.
   snapshot takes 50 ms the first time, 25 ms then. Snapshots that fail
   (no git) are said once, and rewinds then put back the conversation only.
   Not tested in a sandbox yet.
+
+### Stage 4, as built
+
+- **biv**: `Chat::write(&[Message])` writes messages (`User`, `Results`,
+  `Answer { reasoning, text, calls }`) after the conversation, each message
+  then its answer, as the chat template writes them, and processes them
+  without generating; the chat is then as after the last answer
+  generated (its end token pending). A turn's tokens come from the same code
+  as `send`'s and `send_tool_responses`'s; an answer's from the template
+  rendering it after a stand-in message, less the generation prompt, cut at
+  the end token. Calls' arguments that read as JSON (numbers, booleans,
+  arrays, objects) are given to the template as that. Reasoning is written
+  only when the chat thinks. With the compiled templates (Qwen3.5 to 4,
+  Flint, Inkling-2) and the built-in ChatML; Flint's and Inkling's built-in
+  formats refuse. Tested against scripted generations: the tokens written
+  are those generated, with Inkling-2's template and Qwen3.6's (compiled
+  and built-in, thinking on and off).
+- **Which model's**: a `model` event (`spec`, `name`, `vocab`, `system`:
+  the system prompt's hash) marks a conversation written again; the model
+  in force at a point of the events is the last one's before it, else the
+  header's. It updates `meta.json`'s `model`, so that `-c` goes on with
+  the new model. The note on the system prompt compares with the last
+  `model` event's.
+- **Resuming** writes the conversation again when the vocabulary in force
+  differs from this model's, or there are no tokens (its model ran on a
+  vcode server); the remote refusal stays for stage 5. The messages come
+  from the events since the last compaction: a `user` event's text after
+  the `carry`s since the one before (those marked `first` in front, as the
+  agent keeps them), `results`, `answer` (`thinking`, `text`, `calls`); a
+  message without its answer (it failed, or vcode ended before) is left
+  out, and so are subagents' events. The context's size is estimated from
+  the texts' tokens before (16 tokens a message for the template's). Then
+  the state is dropped and written again, with the tokens. The next
+  message carries a note that the conversation started on another day,
+  with another model.
+- **Rewinds** to a message from before a `model` event (or without `pos`:
+  sessions from before stage 3, now listed too) make a fork without
+  tokens, which resuming writes again for this model.
+- **Measured**: a session of the 35B-A3B (a read, its result, reasoning)
+  went on with Inkling-2-Mini (rewritten in 0.5 s, the code word and the
+  file's animal known), then `-c` went on with Inkling-2 from its tokens,
+  then `-m` the 35B-A3B again listed the four messages, Inkling's answers
+  included; a rewind from the 35B-A3B to a message of Inkling's time
+  rebuilt the fork (2302 tokens) and it knew the two messages before.
+  Inkling-2 on Metal gives no state to save (biv's `state_id`): its
+  sessions keep their tokens only.
 
 ## Prior art
 

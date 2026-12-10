@@ -21,7 +21,7 @@ use std::fmt;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use biv::chat::{Chat, ChatOptions, Event, Prefix, TurnStats};
+use biv::chat::{Chat, ChatOptions, Event, Message, Prefix, TurnStats};
 use biv::engine::Engine;
 use biv::sampler::{Sampler, SamplerConfig};
 use biv::state::{Checkpoint, Rows};
@@ -145,6 +145,15 @@ pub trait Conversation {
     fn restore(&mut self, _transcript: &Transcript) -> Result<(), Error> {
         Err(Error::Other(
             "a conversation on a vcode server can't be restored yet".into(),
+        ))
+    }
+
+    /// `messages` written after the conversation as this model's template
+    /// writes them, and processed, without generating (see biv's
+    /// `Chat::write`): the tokens processed
+    fn write(&mut self, _messages: &[Message]) -> Result<usize, Error> {
+        Err(Error::Other(
+            "a conversation on a vcode server can't be written yet".into(),
         ))
     }
 
@@ -480,6 +489,10 @@ impl Conversation for LocalChat<'_> {
 
     fn restore(&mut self, transcript: &Transcript) -> Result<(), Error> {
         Ok(self.chat.restore_transcript(transcript)?)
+    }
+
+    fn write(&mut self, messages: &[Message]) -> Result<usize, Error> {
+        Ok(self.chat.write(messages)?)
     }
 
     fn state_id(&self) -> Option<String> {
