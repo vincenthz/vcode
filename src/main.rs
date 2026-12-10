@@ -11,6 +11,7 @@ mod remote;
 mod roles;
 mod sandbox;
 mod session;
+mod state;
 mod skills;
 mod tar;
 mod tools;
@@ -62,6 +63,9 @@ usage: vcode [options] [directory]
       --record <level>     what is kept of the session: full, tokens or none
                            (also /session record) [default: the configuration's,
                            else full]
+      --state-budget <n>   the disk the model's state of all sessions takes at
+                           most, e.g. 32g; the least recently used goes first
+                           [default: the configuration's, else 32g]
   -y, --yolo               run commands and edit files without asking
   -P, --pilot              pilot mode: the agent only plans and directs
                            subagents (explore, implement, verify, review,
@@ -166,6 +170,8 @@ struct Args {
     all: bool,
     /// --record
     record: Option<session::Level>,
+    /// --state-budget
+    state_budget: Option<u64>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -194,6 +200,7 @@ fn parse_args() -> Result<Args, String> {
             resume: None,
             headless: false,
             given: Given::default(),
+            state_budget: state::DEFAULT_BUDGET,
         },
         compute: Compute::Auto,
         prompt: None,
@@ -208,6 +215,7 @@ fn parse_args() -> Result<Args, String> {
         resume: None,
         all: false,
         record: None,
+        state_budget: None,
     };
     let mut it = std::env::args().skip(1).peekable();
     while let Some(flag) = it.next() {
@@ -234,6 +242,13 @@ fn parse_args() -> Result<Args, String> {
                 a.record = Some(
                     session::Level::parse(&v)
                         .ok_or_else(|| format!("--record: full, tokens or none, not '{v}'"))?,
+                );
+            }
+            "--state-budget" => {
+                let v = val()?;
+                a.state_budget = Some(
+                    state::parse_size(&v)
+                        .ok_or_else(|| format!("--state-budget: a size, e.g. 32g, not '{v}'"))?,
                 );
             }
             "-y" | "--yolo" => a.yolo = true,
@@ -317,6 +332,10 @@ fn settle(a: &mut Args) -> Result<(), String> {
         eprintln!("vcode: {w}");
     }
     a.cfg.record = a.record.or(settings.record).unwrap_or(session::Level::Full);
+    a.cfg.state_budget = a
+        .state_budget
+        .or(settings.state_budget)
+        .unwrap_or(state::DEFAULT_BUDGET);
     let store = session::Store::default();
     let all = a.all || a.cfg.headless;
     let meta = match (&a.resume, a.continue_last) {

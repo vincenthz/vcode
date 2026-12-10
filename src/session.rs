@@ -271,14 +271,13 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fs::rename(&tmp, path)
 }
 
-/// The bytes of the files of `dir`
+/// The bytes of the files of `dir`, and of its directories'
 fn dir_bytes(dir: &Path) -> u64 {
     fs::read_dir(dir).map_or(0, |entries| {
         entries
             .flatten()
-            .filter_map(|e| e.metadata().ok())
-            .filter(|m| m.is_file())
-            .map(|m| m.len())
+            .filter_map(|e| Some((e.path(), e.metadata().ok()?)))
+            .map(|(p, m)| if m.is_dir() { dir_bytes(&p) } else { m.len() })
             .sum()
     })
 }
@@ -358,7 +357,8 @@ fn read_events(text: &str) -> Result<Vec<Value>, String> {
 /// Where the sessions are: `sessions/` in vcode's data directory
 #[derive(Debug, Clone)]
 pub struct Store {
-    root: PathBuf,
+    /// where the projects' directories are
+    pub root: PathBuf,
 }
 
 impl Default for Store {
@@ -952,9 +952,16 @@ impl Recorder {
                     m.dir.display()
                 ));
                 if level == Level::Full {
-                    s.push_str(
-                        "\n(the model's state isn't saved yet: a resume processes the tokens again)",
-                    );
+                    let state = dir_bytes(&m.dir.join("state"));
+                    s.push_str(&if crate::state::has_state(&m.dir) {
+                        format!(
+                            "\nthe model's state: {}, read back when it is resumed",
+                            bytes(state)
+                        )
+                    } else {
+                        "\nthe model's state: not saved (yet): a resume processes the tokens again"
+                            .into()
+                    });
                 }
             }
         }

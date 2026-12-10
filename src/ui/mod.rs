@@ -258,6 +258,8 @@ struct Picker {
     all: bool,
     /// `d` was pressed once on the one selected
     deleting: bool,
+    /// the ids of those with the model's state saved: resumed at once
+    with_state: std::collections::HashSet<String>,
 }
 
 struct App {
@@ -1232,11 +1234,17 @@ impl App {
                 return;
             }
         }
+        let with_state = list
+            .iter()
+            .filter(|m| crate::state::has_state(&m.dir))
+            .map(|m| m.id.clone())
+            .collect();
         self.picker = Some(Picker {
             list,
             at: 0,
             all,
             deleting: false,
+            with_state,
         });
     }
 
@@ -1330,6 +1338,10 @@ impl App {
                 session::ago(m.updated, now)
             );
             let mut tail = format!(" {} msg · {} tok", m.turns, kilo(m.tokens));
+            // read back at once, rather than processed again
+            if p.with_state.contains(&m.id) {
+                tail.push_str(" · state");
+            }
             if m.source == session::Source::Headless {
                 tail.push_str(" · -p");
             }

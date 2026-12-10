@@ -10,7 +10,11 @@
 //! The system prompt of each kind of conversation (the main agent's, the
 //! pilot's, each role's) is processed once and saved: [`Prefixes`] keeps
 //! them, by their system prompt and tools, and every conversation that
-//! starts with the same ones starts from the saved prefix.
+//! starts with the same ones starts from the saved prefix. With a directory
+//! for them ([`Prefixes::on_disk`]), they are kept there too: the next
+//! vcode starts from them (see [`crate::state`]).
+
+use std::path::PathBuf;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -20,8 +24,11 @@ use std::time::{Duration, Instant};
 use biv::chat::{Chat, ChatOptions, Event, Prefix, TurnStats};
 use biv::engine::Engine;
 use biv::sampler::{Sampler, SamplerConfig};
-use biv::tokenizer::Tokenizer;
+use biv::state::{Checkpoint, Rows};
+use biv::tokenizer::{TokenId, Tokenizer};
 use biv::transcript::Transcript;
+
+use crate::state;
 
 /// What is given to the model
 #[derive(Clone, Copy)]
@@ -62,6 +69,12 @@ impl From<String> for Error {
     }
 }
 
+impl From<&str> for Error {
+    fn from(s: &str) -> Error {
+        Error::Other(s.into())
+    }
+}
+
 /// How a conversation started, or its system prompt changed
 #[derive(Debug, Clone, Default)]
 pub struct Opened {
@@ -69,6 +82,8 @@ pub struct Opened {
     pub system: usize,
     /// the time it took to process them, None if they were saved already
     pub processed: Option<Duration>,
+    /// the time it took to read their state back from the disk instead
+    pub read: Option<Duration>,
     /// bytes of the session
     pub memory: usize,
     /// where it runs, as shown: the engine's description, or a server's name
@@ -132,17 +147,64 @@ pub trait Conversation {
             "a conversation on a vcode server can't be restored yet".into(),
         ))
     }
+
+    /// What its state in parts depends on (see biv's `Engine::state_id`):
+    /// None when it can't be copied out, as on a server
+    fn state_id(&self) -> Option<String> {
+        None
+    }
+
+    /// The tokens a new conversation starts with: its system prompt and tools
+    fn opening_tokens(&self) -> Result<Vec<TokenId>, Error> {
+        Err(NO_STATE.into())
+    }
+
+    /// The rows of the tokens `from..to` of its state
+    fn state_rows(&self, _from: usize, _to: usize) -> Result<Rows, Error> {
+        Err(NO_STATE.into())
+    }
+
+    /// The rest of its state, after the tokens processed
+    fn checkpoint(&self) -> Result<Checkpoint, Error> {
+        Err(NO_STATE.into())
+    }
+
+    /// Replace the conversation with `transcript`'s, its state read back
+    /// from `rows` and `checkpoint` (see biv's `Chat::restore_state`)
+    fn restore_state(
+        &mut self,
+        _transcript: &Transcript,
+        _rows: &mut dyn Iterator<Item = Result<Rows, biv::Error>>,
+        _checkpoint: Checkpoint,
+    ) -> Result<(), Error> {
+        Err(NO_STATE.into())
+    }
 }
+
+const NO_STATE: &str = "this conversation's state can't be copied out";
 
 /// The system prompts processed, by system prompt and tools
 type Key = (Option<String>, Vec<String>);
 
 /// The saved system prompts of an engine's conversations, shared by its
-/// threads
+/// threads, and the directory where they are kept for the next vcode
 #[derive(Clone, Default)]
-pub struct Prefixes(Arc<Mutex<HashMap<Key, Arc<Prefix>>>>);
+pub struct Prefixes(Arc<Mutex<HashMap<Key, Arc<Prefix>>>>, Option<PathBuf>);
+
+/// How a conversation's system prompt came to be: processed, read back
+/// from the disk, or neither (saved in memory)
+#[derive(Debug, Clone, Copy, Default)]
+struct Started {
+    processed: Option<Duration>,
+    read: Option<Duration>,
+}
 
 impl Prefixes {
+    /// Kept in `dir` too, and read from there first
+    pub fn on_disk(dir: PathBuf) -> Prefixes {
+        Prefixes(Arc::default(), Some(dir))
+    }
+
     /// Tokens of the system prompt of conversations with `opts`, if one was
     /// processed
     pub fn n_system(&self, opts: &ChatOptions) -> Option<usize> {
@@ -152,8 +214,8 @@ impl Prefixes {
     }
 
     /// The prefix of `chat`'s system prompt and tools, processed on it if
-    /// it is the first, then restored: and whether it was processed
-    fn start(&self, chat: &mut Chat<'_>) -> Result<(Arc<Prefix>, Option<Duration>), Error> {
+    /// it is the first (or read back from the disk), then restored
+    fn start(&self, chat: &mut Chat<'_>) -> Result<(Arc<Prefix>, Started), Error> {
         let key = (chat.opts.system.clone(), chat.opts.tools.clone());
         // held while processing: tasks of the same role starting together
         // wait for the first, rather than processing it each
@@ -162,13 +224,107 @@ impl Prefixes {
             let p = p.clone();
             drop(map);
             chat.restore(&p)?;
-            return Ok((p, None));
+            return Ok((p, Started::default()));
         }
         let t = Instant::now();
-        chat.reset()?;
+        let mut started = Started::default();
+        let read = self
+            .1
+            .as_ref()
+            .is_some_and(|dir| state::load_prefix(&mut ChatRef(chat), dir));
+        if read {
+            started.read = Some(t.elapsed());
+        } else {
+            chat.reset()?;
+        }
+        // nothing processed when it was read back
         let p = Arc::new(chat.save()?);
+        if !read {
+            started.processed = Some(t.elapsed());
+            if let Some(dir) = &self.1 {
+                // a cache: a failure only costs the next start the time
+                let _ = state::save_prefix(&ChatRef(chat), dir);
+            }
+        }
         map.insert(key, p.clone());
-        Ok((p, Some(t.elapsed())))
+        Ok((p, started))
+    }
+}
+
+/// A chat as a [`Conversation`], for the state's functions
+struct ChatRef<'a, 'm>(&'a mut Chat<'m>);
+
+impl Conversation for ChatRef<'_, '_> {
+    fn opts(&self) -> &ChatOptions {
+        &self.0.opts
+    }
+
+    fn turn(
+        &mut self,
+        _: Input<'_>,
+        _: &mut dyn FnMut(Event<'_>),
+        _: &(dyn Fn() -> bool + Sync),
+    ) -> Result<TurnStats, Error> {
+        unreachable!("only the state")
+    }
+
+    fn n_past(&self) -> usize {
+        self.0.n_past()
+    }
+
+    fn n_tokens(&self) -> usize {
+        self.0.n_tokens()
+    }
+
+    fn n_system(&self) -> usize {
+        self.0.n_past()
+    }
+
+    fn count(&mut self, _: &[&str]) -> Vec<usize> {
+        Vec::new()
+    }
+
+    fn set_reply(&mut self, _: bool, _: usize) {}
+
+    fn clear(&mut self) -> Result<(), Error> {
+        Ok(self.0.reset()?)
+    }
+
+    fn resize(&mut self, _: usize) -> Result<(), Error> {
+        unreachable!("only the state")
+    }
+
+    fn reconfigure(&mut self, _: ChatOptions) -> Result<Opened, Error> {
+        unreachable!("only the state")
+    }
+
+    fn transcript(&self) -> Option<Transcript> {
+        Some(self.0.transcript())
+    }
+
+    fn state_id(&self) -> Option<String> {
+        self.0.state_id()
+    }
+
+    fn opening_tokens(&self) -> Result<Vec<TokenId>, Error> {
+        Ok(self.0.opening_tokens()?)
+    }
+
+    fn state_rows(&self, from: usize, to: usize) -> Result<Rows, Error> {
+        Ok(self.0.state_rows(from, to)?)
+    }
+
+    fn checkpoint(&self) -> Result<Checkpoint, Error> {
+        Ok(self.0.checkpoint()?)
+    }
+
+    fn restore_state(
+        &mut self,
+        transcript: &Transcript,
+        rows: &mut dyn Iterator<Item = Result<Rows, biv::Error>>,
+        checkpoint: Checkpoint,
+    ) -> Result<(), Error> {
+        Ok(self.0.restore_state(transcript, rows, checkpoint)?)
     }
 }
 
@@ -188,10 +344,11 @@ impl<'m> Local<'m> {
         sampling: SamplerConfig,
     ) -> Result<(LocalChat<'m>, Opened), Error> {
         let mut chat = Chat::new(self.engine, self.tok, opts)?;
-        let (prefix, processed) = self.prefixes.start(&mut chat)?;
+        let (prefix, started) = self.prefixes.start(&mut chat)?;
         let opened = Opened {
             system: prefix.n_past(),
-            processed,
+            processed: started.processed,
+            read: started.read,
             memory: chat.memory().allocated(),
             place: self.engine.description(),
         };
@@ -267,12 +424,23 @@ impl Conversation for LocalChat<'_> {
         // only the system prompt: restored, rather than processed again
         let fresh = self.chat.n_tokens() <= self.prefix.n_past();
         let transcript = self.chat.transcript();
+        // the state copied out, to be put back rather than processed again
+        let mut parts = if fresh {
+            None
+        } else {
+            self.state_parts().ok()
+        };
         let prefix = &self.prefix;
-        let renew = |chat: &mut Chat, context: usize| -> Result<(), Error> {
+        let mut renew = |chat: &mut Chat, context: usize| -> Result<(), Error> {
             chat.opts.context = context;
             chat.reset()?;
             if fresh {
                 chat.restore(prefix)?;
+            } else if let Some((rows, cp)) = parts.take()
+                && chat
+                    .restore_state(&transcript, rows.into_iter().map(Ok), cp)
+                    .is_ok()
+            {
             } else {
                 chat.restore_transcript(&transcript)?;
             }
@@ -292,11 +460,12 @@ impl Conversation for LocalChat<'_> {
     fn reconfigure(&mut self, opts: ChatOptions) -> Result<Opened, Error> {
         let old = std::mem::replace(&mut self.chat.opts, opts);
         match self.prefixes.start(&mut self.chat) {
-            Ok((prefix, processed)) => {
+            Ok((prefix, started)) => {
                 self.prefix = prefix;
                 Ok(Opened {
                     system: self.prefix.n_past(),
-                    processed,
+                    processed: started.processed,
+                    read: started.read,
                     memory: self.chat.memory().allocated(),
                     place: String::new(),
                 })
@@ -316,7 +485,48 @@ impl Conversation for LocalChat<'_> {
     fn restore(&mut self, transcript: &Transcript) -> Result<(), Error> {
         Ok(self.chat.restore_transcript(transcript)?)
     }
+
+    fn state_id(&self) -> Option<String> {
+        self.chat.state_id()
+    }
+
+    fn opening_tokens(&self) -> Result<Vec<TokenId>, Error> {
+        Ok(self.chat.opening_tokens()?)
+    }
+
+    fn state_rows(&self, from: usize, to: usize) -> Result<Rows, Error> {
+        Ok(self.chat.state_rows(from, to)?)
+    }
+
+    fn checkpoint(&self) -> Result<Checkpoint, Error> {
+        Ok(self.chat.checkpoint()?)
+    }
+
+    fn restore_state(
+        &mut self,
+        transcript: &Transcript,
+        rows: &mut dyn Iterator<Item = Result<Rows, biv::Error>>,
+        checkpoint: Checkpoint,
+    ) -> Result<(), Error> {
+        Ok(self.chat.restore_state(transcript, rows, checkpoint)?)
+    }
 }
+
+impl LocalChat<'_> {
+    /// The conversation's whole state, copied out
+    fn state_parts(&self) -> Result<(Vec<Rows>, Checkpoint), Error> {
+        let n = self.chat.n_past();
+        let rows = (0..n)
+            .step_by(RESIZE_CHUNK)
+            .map(|a| self.chat.state_rows(a, (a + RESIZE_CHUNK).min(n)))
+            .collect::<Result<_, _>>()?;
+        Ok((rows, self.chat.checkpoint()?))
+    }
+}
+
+/// Tokens of the rows copied at once to move a conversation to another
+/// context
+const RESIZE_CHUNK: usize = 8192;
 
 /// The model the vcode servers run, as one of them says
 #[derive(Debug, Clone)]

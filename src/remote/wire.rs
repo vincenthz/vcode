@@ -348,6 +348,7 @@ fn read_opened(m: &Map<'_>) -> R<Opened> {
     Ok(Opened {
         system: us(m.req("system"))?,
         processed: m.opt::<u64>("processed_ms")?.map(Duration::from_millis),
+        read: None,
         memory: us(m.req("memory"))?,
         place: m.or_default("place")?,
     })
@@ -650,6 +651,7 @@ mod tests {
         let opened = Opened {
             system: 5,
             processed: Some(Duration::from_millis(1500)),
+            read: None,
             memory: 1 << 30,
             place: "metal".into(),
         };

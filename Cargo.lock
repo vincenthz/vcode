@@ -83,7 +83,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 [[package]]
 name = "biv"
 version = "0.1.0"
-source = "git+https://github.com/vincenthz/biv#29c19358b499102cbeaa78656fa89c4f79736f16"
+source = "git+https://github.com/vincenthz/biv#19d6d25097953cdf3f8522f67d63542a1e07ae80"
 dependencies = [
  "libm",
  "objc2",
@@ -96,7 +96,7 @@ dependencies = [
 [[package]]
 name = "biv-cli"
 version = "0.1.0"
-source = "git+https://github.com/vincenthz/biv#29c19358b499102cbeaa78656fa89c4f79736f16"
+source = "git+https://github.com/vincenthz/biv#19d6d25097953cdf3f8522f67d63542a1e07ae80"
 dependencies = [
  "biv",
  "ctrlc",

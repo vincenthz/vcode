@@ -85,6 +85,8 @@ pub struct Config {
     pub headless: bool,
     /// what the command line said, which a session resumed at startup keeps
     pub given: Given,
+    /// bytes of the model's state of all sessions, at most
+    pub state_budget: u64,
 }
 
 /// Settings given on the command line: a session resumed at startup keeps
@@ -500,7 +502,7 @@ fn run(
                 let local = Local {
                     engine: &h,
                     tok,
-                    prefixes: Prefixes::default(),
+                    prefixes: prefixes(&cfg),
                 };
                 session(&cfg, Some(local), Some(&h), setup, rx, tx, stop)
             })
@@ -510,11 +512,19 @@ fn run(
             let local = Local {
                 engine: m.engine.as_ref(),
                 tok,
-                prefixes: Prefixes::default(),
+                prefixes: prefixes(&cfg),
             };
             session(&cfg, Some(local), None, setup, rx, tx, stop)
         }
     })
+}
+
+/// The system prompts' state, kept on disk too at the level full
+fn prefixes(cfg: &Config) -> Prefixes {
+    match cfg.record {
+        Level::Full => Prefixes::on_disk(crate::state::prefixes_dir()),
+        _ => Prefixes::default(),
+    }
 }
 
 /// What the session needs of the model, wherever it runs
@@ -585,7 +595,7 @@ fn session<'m>(
     let _ = tx.send(Msg::Status("reading the system prompt".into()));
     let t = Instant::now();
     let servers = cfg.remote.get();
-    let (chat, _) = open(
+    let (chat, opened) = open(
         local.as_ref(),
         servers.as_deref(),
         &setup.key,
@@ -594,11 +604,18 @@ fn session<'m>(
     )?;
     let _ = tx.send(Msg::Context(chat.n_past()));
     let _ = tx.send(Msg::Status(String::new()));
-    let _ = tx.send(Msg::Info(format!(
-        "system prompt: {} tokens in {:.1}s",
-        chat.n_system(),
-        t.elapsed().as_secs_f64()
-    )));
+    let _ = tx.send(Msg::Info(match opened.read {
+        Some(r) => format!(
+            "system prompt: {} tokens, read back in {:.2}s",
+            chat.n_system(),
+            r.as_secs_f64()
+        ),
+        None => format!(
+            "system prompt: {} tokens in {:.1}s",
+            chat.n_system(),
+            t.elapsed().as_secs_f64()
+        ),
+    }));
     if shared.is_some() {
         let _ = tx.send(Msg::Info(format!(
             "subagents: up to {} at a time here, in batched passes",
@@ -630,6 +647,9 @@ fn session<'m>(
         model_name: setup.name.clone(),
         backend: setup.backend.clone(),
         vocab,
+        state: None,
+        state_budget: cfg.state_budget,
+        state_failed: false,
         worker: Worker {
             local,
             remote: cfg.remote.clone(),
@@ -695,6 +715,8 @@ fn session<'m>(
                 let _ = tx.send(Msg::Idle);
             }
             Cmd::Resize { sub, tokens } => {
+                // it may compact the conversation first
+                agent.worker.stop.store(false, Ordering::SeqCst);
                 agent.resize(sub, tokens);
                 let _ = tx.send(Msg::Idle);
             }
@@ -704,7 +726,15 @@ fn session<'m>(
                 let _ = tx.send(Msg::Idle);
             }
             Cmd::Session => {
-                let s = agent.worker.log.lock().describe();
+                let log = agent.worker.log.lock();
+                let mut s = log.describe();
+                let root = log.store().root.clone();
+                drop(log);
+                s.push_str(&format!(
+                    "\nthe model's state of all sessions: {} of {} at most (--state-budget)",
+                    session::bytes(crate::state::total(&root, &crate::state::prefixes_dir())),
+                    session::bytes(agent.state_budget)
+                ));
                 agent.worker.send(Msg::Info(s));
             }
             Cmd::Record(level) => agent.record_level(level),
@@ -761,6 +791,12 @@ struct Agent<'m> {
     backend: String,
     /// its vocabulary, when it runs here: the sessions whose tokens it reads
     vocab: Option<String>,
+    /// the model's state of the conversation, as written to its session
+    state: Option<crate::state::Written>,
+    /// bytes of the state of all sessions, at most
+    state_budget: u64,
+    /// writing the state failed: not tried again in this session
+    state_failed: bool,
     worker: Worker<'m>,
 }
 
@@ -1812,8 +1848,9 @@ impl Agent<'_> {
         });
     }
 
-    /// The conversation in a new session of `n` tokens, processed again, or
-    /// unchanged when it doesn't fit
+    /// The conversation in a new session of `n` tokens, its state moved
+    /// there (or its tokens processed again); compacted first when it
+    /// doesn't fit, and unchanged when even that doesn't
     fn resize_main(&mut self, n: usize) {
         if n == self.chat.opts().context {
             self.worker.info(format!("context: already {n} tokens"));
@@ -1821,12 +1858,19 @@ impl Agent<'_> {
         }
         let tokens = self.chat.n_tokens();
         if tokens as f64 > COMPACT_AT * n as f64 {
-            self.worker.send(Msg::Error(format!(
-                "the conversation ({tokens} tokens) doesn't fit in {n}; /compact or /clear first"
-            )));
-            return;
+            self.worker.info(format!(
+                "the conversation ({tokens} tokens) doesn't fit in {n}: compacting it first"
+            ));
+            self.compact();
+            let tokens = self.chat.n_tokens();
+            if self.worker.stopped() || tokens as f64 > COMPACT_AT * n as f64 {
+                self.worker.send(Msg::Error(format!(
+                    "the conversation ({tokens} tokens) still doesn't fit in {n}: the context is unchanged"
+                )));
+                return;
+            }
         }
-        if tokens > self.chat.n_system() {
+        if tokens > self.chat.n_system() && self.chat.state_id().is_none() {
             self.worker.info(format!(
                 "processing the conversation again ({tokens} tokens)"
             ));
@@ -2037,6 +2081,7 @@ impl Agent<'_> {
                 ]));
                 let plan = self.worker.plan.take();
                 self.clear();
+                self.next_segment();
                 let mut carry = format!(
                     "(Our earlier conversation was cleared to free context. Your summary of it:)\n\n{}",
                     summary.trim()
@@ -2060,6 +2105,7 @@ impl Agent<'_> {
             Err(e) => {
                 // no room even for the summary: start over
                 self.clear();
+                self.next_segment();
                 self.worker.send(Msg::Error(format!(
                     "could not summarize ({e}); the conversation was cleared"
                 )));
@@ -2194,8 +2240,9 @@ impl Agent<'_> {
         }
     }
 
-    /// The conversation's tokens saved with the session: a turn is over
-    fn save_tokens(&self) {
+    /// The conversation's tokens saved with the session, and its state at
+    /// the level full: a turn is over
+    fn save_tokens(&mut self) {
         let t = self.chat.transcript();
         let mut log = self.worker.log.lock();
         log.turn(t.as_ref(), self.chat.n_tokens());
@@ -2203,6 +2250,62 @@ impl Agent<'_> {
         drop(log);
         if let Some(e) = error {
             self.worker.send(Msg::Error(e));
+        }
+        self.save_state();
+    }
+
+    /// What the model's state of the conversation gained written to its
+    /// session, at the level full; the state of all sessions then kept
+    /// under the budget
+    fn save_state(&mut self) {
+        let (dir, root) = {
+            let log = self.worker.log.lock();
+            if log.level() != Level::Full || !log.began() {
+                return;
+            }
+            (
+                log.meta().map(|m| m.dir.clone()),
+                log.store().root.clone(),
+            )
+        };
+        let Some(dir) = dir.filter(|d| !d.as_os_str().is_empty()) else {
+            return;
+        };
+        if self.state_failed || self.chat.state_id().is_none() {
+            return;
+        }
+        let t = Instant::now();
+        let prefixes = crate::state::prefixes_dir();
+        match crate::state::save(&*self.chat, &mut self.state, &dir, &prefixes) {
+            Ok(bytes) => {
+                trace::event(
+                    self.worker.trace,
+                    &format!(
+                        "state: {} written in {:.2}s",
+                        session::bytes(bytes),
+                        t.elapsed().as_secs_f64()
+                    ),
+                    "",
+                );
+                crate::state::trim(&root, &prefixes, self.state_budget, self.state.as_ref());
+            }
+            Err(e) => {
+                self.state_failed = true;
+                self.state = None;
+                let _ = std::fs::remove_dir_all(dir.join("state"));
+                self.worker.send(Msg::Error(format!(
+                    "saving the model's state: {e}; the session is saved without it from now on"
+                )));
+            }
+        }
+    }
+
+    /// The conversation replaced by a summary: its state starts again, in
+    /// the next segment
+    fn next_segment(&mut self) {
+        let start = self.chat.n_system();
+        if let Some(w) = &mut self.state {
+            w.next_segment(start);
         }
     }
 
@@ -2221,6 +2324,8 @@ impl Agent<'_> {
     /// A new session: the one going on is closed, as saved
     fn new_session(&mut self) {
         self.worker.log.lock().restart();
+        self.state = None;
+        self.state_failed = false;
         self.session_shown();
     }
 
@@ -2233,8 +2338,26 @@ impl Agent<'_> {
         let began = log.began();
         let error = log.take_error();
         drop(log);
+        // the model's state: deleted, or written at once
+        let dir = self.worker.log.lock().meta().map(|m| m.dir.clone());
+        if old == Level::Full && level != Level::Full {
+            if let Some(dir) = &dir
+                && !dir.as_os_str().is_empty()
+            {
+                let _ = std::fs::remove_dir_all(dir.join("state"));
+            }
+            self.state = None;
+        }
+        if old != Level::Full && level == Level::Full {
+            self.state = None;
+            self.state_failed = false;
+            self.save_state();
+        }
         let what = match (old == level, level, began) {
             (true, ..) => format!("the session's level is already {}", level.name()),
+            (_, Level::Full, true) => {
+                "the session is saved, at level full: the model's state too".into()
+            }
             (_, Level::None, true) => {
                 "the session isn't saved anymore: its files are deleted".into()
             }
@@ -2398,8 +2521,10 @@ impl Agent<'_> {
             _ => self.chat.opts().context,
         }
         .min(self.max_context);
-        // room for the conversation, and an answer
+        // room for the conversation, and an answer: a --ctx too small
+        // compacts it, once resumed in one large enough
         let needed = tokens.len() + reserve(self.chat.opts());
+        let shrink = (given.context && context < needed).then_some(context);
         if context < needed {
             if needed > self.max_context {
                 return fail(
@@ -2463,24 +2588,58 @@ impl Agent<'_> {
         }
         self.session_shown();
 
-        // processed again
+        // read back, or processed again
         let n = tokens.len();
-        let _ = tx.send(Msg::Info(format!(
-            "session {id}: processing its {n} tokens again"
-        )));
         let t = Instant::now();
-        match self.chat.restore(tokens) {
-            Ok(()) => {
-                let _ = tx.send(Msg::Info(format!(
-                    "session {id} resumed in {:.1}s",
-                    t.elapsed().as_secs_f64()
-                )));
+        self.state = None;
+        self.state_failed = false;
+        let dir = saved.meta.dir.clone();
+        let mut read = false;
+        if saved.meta.level == Level::Full && crate::state::has_state(&dir) {
+            let _ = tx.send(Msg::Status(format!("reading back the state of session {id}")));
+            match crate::state::restore(
+                &mut *self.chat,
+                &dir,
+                &crate::state::prefixes_dir(),
+                tokens,
+            ) {
+                Ok(w) => {
+                    let _ = tx.send(Msg::Info(format!(
+                        "session {id} resumed in {:.1}s, its state read back ({n} tokens)",
+                        t.elapsed().as_secs_f64()
+                    )));
+                    self.state = Some(w);
+                    read = true;
+                }
+                Err(e) => {
+                    let _ = tx.send(Msg::Info(format!(
+                        "session {id}: its state can't be read back ({e})"
+                    )));
+                }
             }
-            Err(e) => {
-                self.clear();
-                self.worker.send(Msg::Error(format!(
-                    "session {id}: {e}; its conversation starts over"
-                )));
+            let _ = tx.send(Msg::Status(String::new()));
+        }
+        if !read {
+            let _ = tx.send(Msg::Info(format!(
+                "session {id}: processing its {n} tokens again"
+            )));
+            let t = Instant::now();
+            match self.chat.restore(tokens) {
+                Ok(()) => {
+                    let _ = tx.send(Msg::Info(format!(
+                        "session {id} resumed in {:.1}s",
+                        t.elapsed().as_secs_f64()
+                    )));
+                    // its state written again, for the next time
+                    let _ = std::fs::remove_dir_all(dir.join("state"));
+                    self.save_state();
+                }
+                Err(e) => {
+                    self.clear();
+                    self.worker.send(Msg::Error(format!(
+                        "session {id}: {e}; its conversation starts over"
+                    )));
+                }
             }
         }
         let _ = tx.send(Msg::Context(self.chat.n_past()));
@@ -2526,6 +2685,9 @@ impl Agent<'_> {
                 None,
                 false,
             );
+        }
+        if let Some(n) = shrink {
+            self.resize(false, n);
         }
     }
 }

@@ -297,30 +297,42 @@ fails it. vcode built without the `collective` feature (`cargo build
 
 Each conversation is saved as you go, per directory, in
 `~/.local/share/vcode/sessions` (`$XDG_DATA_HOME`): its events (what was said,
-the calls and their results, the plan, compactions) as JSON lines, and the
-model's tokens. `-c` (`--continue`) goes on with the directory's last session,
-`-r` (`--resume`) with one picked from a list (↑/↓, enter, `d` deletes, `a`
-adds those of `-p` runs), and `-r ID` with one named by its id, the start of
-it, or its title; `/resume` does the same while running. The transcript is
-shown again and its tokens are processed again: about 3 s for a 2k-token
-session with the 35B-A3B, a few minutes for a long one. The model's state
-(its KV cache) isn't saved yet, so going on with a long session isn't
-instant. A session is resumed with its model (unless `-m` names another one
+the calls and their results, the plan, compactions) as JSON lines, the
+model's tokens, and the model's state after them (its KV cache and recurrent
+states). `-c` (`--continue`) goes on with the directory's last session, `-r`
+(`--resume`) with one picked from a list (↑/↓, enter, `d` deletes, `a` adds
+those of `-p` runs; `state` marks those resumed at once), and `-r ID` with
+one named by its id, the start of it, or its title; `/resume` does the same
+while running. The transcript is shown again and the model's state read
+back: a session of 77k tokens resumes in 0.7 s with the 35B-A3B, where
+processing its tokens again takes 3 minutes (which happens when its state is
+gone, or was made by another model file or backend; it is then written
+again). A session is resumed with its model (unless `-m` names another one
 with the same vocabulary), its context size and its reasoning setting, and is
 open in one vcode at a time.
 
+The state is big, ~22 KB a token with the 35B-A3B and ~68 KB with the 27B
+(1.7 GB for those 77k tokens), so all of it is kept under a budget, 32 GB by
+default (`--state-budget`, or `state-budget` in the configuration): the least
+recently used goes first, and its session then resumes from its tokens. The
+system prompts' state is kept too, in `~/.local/share/vcode/prefixes`, so
+that vcode starts without processing them (3 s, or 0.02 s).
+
 A session is named by its first message, then by the model in the
 background after the first answer; `/rename TITLE` names it and wins.
-`/session` says what it is and where it is saved. What is saved is the level:
-`full` (by default), `tokens` (the same for now: the model's state will be
-`full`'s), or `none`. `--record LEVEL` sets it, `/session record LEVEL`
-changes it while running (`none` deletes what was saved, and back from
-`none` saves the conversation as it is), and so does the configuration file,
-`~/.config/vcode/config` (`$XDG_CONFIG_HOME`):
+`/session` says what it is, where it is saved, and the disk it takes. What
+is saved is the level: `full` (by default: the model's state too), `tokens`
+(the events and tokens: a resume processes them again), or `none`.
+`--record LEVEL` sets it, `/session record LEVEL` changes it while running
+(down from `full` deletes the state, up to it writes it at once, `none`
+deletes what was saved, and back from `none` saves the conversation as it
+is), and so does the configuration file, `~/.config/vcode/config`
+(`$XDG_CONFIG_HOME`):
 
 ```ini
 [sessions]
 record = tokens
+state-budget = 64g
 ```
 
 A `-p` run is saved too, apart from the interface's sessions: `-c` and
@@ -378,8 +390,8 @@ and `/NAME` for each of the project's skills.
 The context is 256k tokens by default (`--ctx`), at most the model's; a session
 allocates its whole KV cache up front, about 6.5 GB with the 35B-A3B at 256k.
 `/context` shows its use, and `/context 64k` changes its size while running:
-the conversation goes on in a new session, its tokens processed again (it must
-fit in 80% of the new size). `/context sub 64k` changes the subagents' for the
+the conversation goes on in a new session, its state moved there (it must fit
+in 80% of the new size: if it doesn't, it is compacted first). `/context sub 64k` changes the subagents' for the
 tasks that start from then on. Sizes are tokens, or with `k` or `m`.
 
 ## Layout
@@ -394,6 +406,7 @@ tasks that start from then on. Sizes are tokens, or with `k` or `m`.
 | `src/sandbox.rs` | sandboxes: ssh hosts and vemu VMs, the tools' operations there, copying both ways |
 | `src/tar.rs` | the tar archives the copies go in, and `cksum`'s CRC |
 | `src/session.rs` | sessions: their events and tokens written as they come, `meta.json`, the lock, listed, found, replayed |
+| `src/state.rs` | the model's state of the sessions and the system prompts on disk, read back, under the budget |
 | `src/json.rs` | a small JSON reader and writer, for the sessions' files |
 | `src/config.rs` | the configuration file (INI) |
 | `src/conv.rs` | conversations with the model, here (a chat on the engine) or on a server, and the saved system prompts |

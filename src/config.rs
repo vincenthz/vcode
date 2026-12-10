@@ -5,6 +5,8 @@
 //! # the sessions kept: full, tokens or none
 //! [sessions]
 //! record = full
+//! # the model's state of all sessions, at most
+//! state-budget = 32g
 //! ```
 //!
 //! Sections in brackets, `key = value` lines (the value up to the end of the
@@ -22,6 +24,8 @@ use crate::session::Level;
 pub struct Settings {
     /// how much of the sessions is kept
     pub record: Option<Level>,
+    /// bytes of the model's state of all sessions, at most
+    pub state_budget: Option<u64>,
 }
 
 /// The file, where the user's configuration directory is
@@ -77,6 +81,11 @@ fn parse(text: &str, path: &Path) -> Result<(Settings, Vec<String>), String> {
                     format!("{}: record is full, tokens or none, not '{value}'", at())
                 })?)
             }
+            ("sessions", "state-budget") => {
+                settings.state_budget = Some(crate::state::parse_size(value).ok_or_else(|| {
+                    format!("{}: state-budget is a size, e.g. 32g, not '{value}'", at())
+                })?)
+            }
             // said once, for the section
             (s, _) if s != "sessions" => {}
             (_, key) => warnings.push(format!("{}: unknown key {key}, left out", at())),
@@ -111,6 +120,13 @@ mod tests {
     #[test]
     fn empty() {
         assert_eq!(read("").unwrap(), (Settings::default(), vec![]));
+    }
+
+    #[test]
+    fn budget() {
+        let (s, w) = read("[sessions]\nstate-budget = 8g\n").unwrap();
+        assert_eq!((s.state_budget, w.len()), (Some(8_000_000_000), 0));
+        assert!(read("[sessions]\nstate-budget = lots\n").unwrap_err().contains("config:2"));
     }
 
     #[test]

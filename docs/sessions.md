@@ -1,7 +1,8 @@
 # Sessions
 
-*Design. Stage 1 (events and tokens) is implemented: see
-[Stage 1, as built](#stage-1-as-built) for where it differs from what
+*Design. Stages 1 (events and tokens) and 2 (the state) are implemented:
+see [Stage 1, as built](#stage-1-as-built) and
+[Stage 2, as built](#stage-2-as-built) for where they differ from what
 follows.*
 
 A session is a conversation kept on disk: vcode can go on with it after
@@ -95,7 +96,7 @@ is a `tokens` session from then on: there is a single fallback.
       state/
         <segment>.kv                     kv cache rows, appended at the end of each turn
         <segment>.<pos>.ckpt             recurrent states after <pos> tokens
-  prefixes/<hash>.kv                     the kv cache of a system prompt and tools
+  prefixes/<hash>.state                  the kv cache of a system prompt and tools
   shadow/<dir>-<hash>.git                the snapshots of the files, for rewinds
 ~/.config/vcode/config                  ($XDG_CONFIG_HOME/vcode, as collective/)
 ```
@@ -448,8 +449,8 @@ the one before is kept.
 
 ### Stage 1, as built
 
-- **Levels**: `full` is accepted, and saves what `tokens` does until stage
-  2. `/session` says so.
+- **Levels**: `full` was accepted, and saved what `tokens` does, until
+  stage 2.
 - **Resuming** processes the tokens of `tokens.bivt` again (biv's
   `Chat::restore_transcript`): 2k tokens in 2.5 s on the 35B-A3B. The
   vocabulary is checked first (`model.vocab`: its size and a hash of its
@@ -482,6 +483,58 @@ the one before is kept.
   of it for a moment.
 - **Titles**: the model's is written on a small chat (8k tokens) after the
   first answer, while vcode waits for the next message; not for `-p` runs.
+
+### Stage 2, as built
+
+- **biv** copies a sequence's state out in
+  parts: `Session::rows(a, b)` (the rows of the layers attending to every
+  position, and the MTP head's history, one row behind) and
+  `Session::checkpoint()` (the delta net states, the rows a sliding window
+  sees, the MTP head's last hidden state), and puts them back
+  (`put_rows`, `put_checkpoint`), through the batch scheduler too.
+  `Chat::state_rows`, `Chat::checkpoint` and `Chat::restore_state(transcript,
+  rows, checkpoint)` wrap them: the tokens before the first rows and after
+  the checkpoint are processed, and the checkpoint carries a hash of its
+  tokens. `biv::state` writes them as records (a header, then the data,
+  read and written without a second copy), each with the engine's
+  `state_id`: the backend's layout (`metal f16`, `cpu f32`) and the
+  model's fingerprint, a hash of its GGUF's metadata, tensors' layout and
+  first bytes. CPU and Metal have it; CUDA and Inkling on Metal refuse,
+  and their sessions resume from their tokens. On the 4B, the 35B-A3B
+  (drafting, batched) and the CPU, a chat restored from its state answers
+  as the chat it came from, to the token (biv's `examples/state.rs`).
+- **The files** are as above; a prefix's name is a hash of the state id and
+  of its exact tokens, so that a session finds the rows it starts after
+  from its own transcript (its segment's first rows say where), and a
+  conversation starting with the same system prompt finds them too. A
+  prefix written as a conversation starts has a checkpoint (it starts the
+  next ones without processing: 0.02 s for 1944 tokens, against 3.1 s); one
+  written by a session, rows only. Prefixes are written at the level
+  `full` only, for every role's system prompt.
+- **When**: at the end of each turn (that is, before each user message),
+  the rows since the last write are appended, in records of 4096 tokens
+  copied out one at a time, and a checkpoint is written. On the agent's
+  thread, not one of its own: a turn's rows take a fraction of a second,
+  and the 1.7 GB of a session of 77k tokens written at once about a second.
+  Every checkpoint is kept (66 MB each on the 35B-A3B), for rewinds.
+- **Resuming** takes the last segment's last checkpoint that its rows
+  reach, within the tokens processed; rows written past it (a turn cut
+  short) are cut off. 77k tokens resumed in 0.7 s, against 175 s processed
+  again. When the state can't be used (gone, refused, another model or
+  backend), the tokens are processed, then the state written again (a
+  session whose state was evicted stays `full`: it is written again the
+  next time it is resumed).
+- **The budget** weighs segments and prefixes alike, least recently used
+  first (by their files' modification times, which a resume or a start
+  touches), after each write; the segment being written isn't evicted.
+  Sizes are powers of 1000 (`32g` is 32 GB), as they are shown.
+- **The context**: `/context` moves the state to the new session in memory
+  rather than processing the tokens again, and compacts a conversation too
+  large for the new size first. A session resumed with a `--ctx` too small
+  is resumed in a context large enough, then compacted down to it.
+- **Shown**: `/session` says the state's size and the budget's use, and the
+  picker marks the sessions resumed from their state (`state`), without a
+  time estimate.
 
 ## Prior art
 
