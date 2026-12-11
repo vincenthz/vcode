@@ -3,6 +3,7 @@
 mod agent;
 mod config;
 mod conv;
+mod download;
 mod json;
 mod procs;
 mod prompt;
@@ -28,23 +29,10 @@ use std::sync::mpsc::channel;
 use agent::{Cmd, Config, Decision, Given, Msg};
 use biv::chat::ReasoningEffort;
 
-/// The models used without `-m`
-const DEFAULT_MODELS: [&str; 3] = [
-    "hf.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF:Q8_0",
-    "hf.co/unsloth/Qwen3.8-27B-GGUF:Q4_1",
-    "hf.co/unsloth/Qwen3.8-27B-GGUF:Q8_0",
-];
-
-fn default_model() -> String {
-    DEFAULT_MODELS
-        .iter()
-        .find(|m| biv_cli::hf::resolve(m).is_ok())
-        .unwrap_or(&DEFAULT_MODELS[1])
-        .to_string()
-}
-
 const USAGE: &str = "\
 usage: vcode [options] [directory]
+       vcode download [model]       download the models vcode is made for, or
+                                    another of Hugging Face (--help)
        vcode sessions [command]     the sessions of a directory: list, rename,
                                     delete, export, prune (--help)
        vcode collective [command]   vcode servers in a collective, as /collective
@@ -52,8 +40,8 @@ usage: vcode [options] [directory]
        vcode serve [options]        a vcode server (--help)
 
   -m, --model <path|name>  GGUF file, or a model of the Hugging Face cache
-                           [default: hf.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF:Q8_0
-                           if downloaded, else hf.co/unsloth/Qwen3.8-27B-GGUF:Q4_1]
+                           [default: the first of `vcode download --list` that
+                           is downloaded; with none, vcode offers to download one]
   -p, --prompt <text>      do one task without the interface, printing the
                            transcript, then exit; \"/SKILL args\" uses one of
                            the project's skills
@@ -175,6 +163,8 @@ struct Args {
     record: Option<session::Level>,
     /// --state-budget
     state_budget: Option<u64>,
+    /// no model vcode is made for is here, and none was named: offer them
+    offer_download: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -220,6 +210,7 @@ fn parse_args() -> Result<Args, String> {
         all: false,
         record: None,
         state_budget: None,
+        offer_download: false,
     };
     let mut it = std::env::args().skip(1).peekable();
     while let Some(flag) = it.next() {
@@ -373,7 +364,8 @@ fn settle(a: &mut Args) -> Result<(), String> {
         a.cfg.resume = Some(m.id);
     }
     if a.cfg.model.is_empty() {
-        a.cfg.model = default_model();
+        a.cfg.model = download::default_model();
+        a.offer_download = !download::CHOICES.iter().any(|c| download::here(c.spec));
     }
     Ok(())
 }
@@ -510,9 +502,33 @@ fn duration_ms(s: &str) -> Option<u64> {
 /// `vcode collective` and `vcode serve`
 fn subcommand() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let Some(sub @ ("collective" | "serve" | "sessions")) = argv.first().map(String::as_str) else {
+    let Some(sub @ ("collective" | "serve" | "sessions" | "download")) =
+        argv.first().map(String::as_str)
+    else {
         return;
     };
+    if sub == "download" {
+        let result = match &argv[1..] {
+            [h] if matches!(h.as_str(), "-h" | "--help" | "help") => {
+                println!("{}", download::USAGE);
+                Ok(())
+            }
+            [] if interactive() => match ui::download::offer(false) {
+                Ok(ui::download::Outcome::Incomplete) => std::process::exit(1),
+                Ok(ui::download::Outcome::Quit) => std::process::exit(130),
+                Ok(_) => Ok(()),
+                Err(e) => Err(e.to_string()),
+            },
+            rest => download::cli(rest),
+        };
+        match result {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1)
+            }
+        }
+    }
     if sub == "sessions" {
         match sessions(&argv[1..]) {
             Ok(()) => std::process::exit(0),
@@ -605,30 +621,36 @@ fn fits_here(model: &str) -> bool {
     let Ok(path) = biv_cli::hf::resolve(model) else {
         return false;
     };
-    let size = std::fs::metadata(&path).map_or(0, |m| m.len());
-    physical_memory().is_none_or(|mem| size.saturating_mul(4) < mem.saturating_mul(3))
+    download::fits(std::fs::metadata(&path).map_or(0, |m| m.len()))
 }
 
-/// Bytes of memory of this machine
-#[cfg(feature = "collective")]
-pub fn physical_memory() -> Option<u64> {
-    if cfg!(target_os = "macos") {
-        let out = std::process::Command::new("sysctl")
-            .args(["-n", "hw.memsize"])
-            .output()
-            .ok()?;
-        return String::from_utf8_lossy(&out.stdout).trim().parse().ok();
+/// Whether standard input and error are a terminal, to ask the user
+fn interactive() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+
+/// Whether to offer models to download before starting: none was named,
+/// none vcode is made for is here, the model is to run here, and the user
+/// is there to answer and didn't say not to ask
+fn offer_download(a: &Args) -> bool {
+    if !a.offer_download
+        || a.cfg.headless
+        || a.compute == Compute::Remote
+        || !interactive()
+        || download::declined()
+    {
+        return false;
     }
-    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kb: u64 = info
-        .lines()
-        .find_map(|l| l.strip_prefix("MemTotal:"))?
-        .trim()
-        .trim_end_matches("kB")
-        .trim()
-        .parse()
-        .ok()?;
-    Some(kb * 1024)
+    // in a collective, the servers may have it
+    #[cfg(feature = "collective")]
+    if a.compute == Compute::Auto
+        && let Ok(dirs) = remote::member::Dirs::new()
+        && let Ok(Some(_)) = dirs.membership(remote::member::Side::Client)
+    {
+        return false;
+    }
+    true
 }
 
 fn main() {
@@ -643,6 +665,28 @@ fn main() {
     if let Err(e) = settle(&mut args) {
         eprintln!("error: {e}");
         std::process::exit(2);
+    }
+    if offer_download(&args) {
+        use ui::download::Outcome;
+        match ui::download::offer(true) {
+            Ok(Outcome::Done) => args.cfg.model = download::default_model(),
+            Ok(Outcome::Incomplete) => {
+                if !download::CHOICES.iter().any(|c| download::here(c.spec)) {
+                    eprintln!("vcode: no model yet: `vcode download` goes on with the download");
+                    std::process::exit(1);
+                }
+                args.cfg.model = download::default_model();
+            }
+            Ok(Outcome::Skipped) => {}
+            Ok(Outcome::Declined) => match download::decline() {
+                Ok(()) => eprintln!(
+                    "vcode: not asking again; `vcode download` downloads models when you want one"
+                ),
+                Err(e) => eprintln!("vcode: {e}"),
+            },
+            Ok(Outcome::Quit) => std::process::exit(130),
+            Err(e) => eprintln!("vcode: the download dialog: {e}"),
+        }
     }
     if let Some(path) = &args.trace
         && let Err(e) = trace::start(path)

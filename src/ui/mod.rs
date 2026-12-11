@@ -3,6 +3,7 @@
 
 mod clipboard;
 mod desktop;
+pub mod download;
 mod input;
 mod text;
 pub mod themes;

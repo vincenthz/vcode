@@ -108,7 +108,7 @@ pub fn serve(args: &[String]) -> Result<()> {
             cpu: !cfg!(target_os = "macos"),
             temperature: None,
             idle: Duration::from_secs(600),
-            memory: crate::physical_memory().map_or(u64::MAX, |m| m / 4 * 3),
+            memory: crate::download::physical_memory().map_or(u64::MAX, |m| m / 4 * 3),
             keep: Some(super::keep::Store {
                 root: crate::sandbox::data_dir().join("serve"),
                 budget: crate::state::DEFAULT_BUDGET,

@@ -17,13 +17,32 @@ cargo build --release
 ```
 
 Models come from the Hugging Face cache, named as biv names them. Without `-m`,
-vcode takes Qwen3.6 35B-A3B (Q8_0) if it is downloaded, else Qwen3.8 27B
-(Q4_1):
+vcode takes the first of these that is downloaded:
+
+| model | `-m` | size |
+|---|---|---|
+| Qwen3.6 35B-A3B | `hf.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF:Q8_0` | 37.8 GB |
+| Qwen4 35B-A3B | `hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` | 36.2 GB |
+| Qwen3.8 27B | `hf.co/unsloth/Qwen3.8-27B-GGUF:Q4_1` | 17.5 GB |
+| Qwen3.8 27B | `hf.co/unsloth/Qwen3.8-27B-GGUF:Q8_0` | 29.0 GB |
+
+Qwen4 reads prompts a little faster than Qwen3.6 (~870 tok/s on an M2 Max), but
+biv has no MTP drafts for it yet, so it answers at about 55 tok/s. When none of the models it is made for is there, vcode offers them at
+startup: the largest that leaves a quarter of the memory free is picked, `space`
+picks others, `enter` downloads, `esc` goes on without, and `n` stops asking.
+`vcode download` offers them again, or downloads any model of the hub:
 
 ```sh
-hf download unsloth/Qwen3.6-35B-A3B-MTP-GGUF Qwen3.6-35B-A3B-Q8_0.gguf   # 37.8 GB
-hf download unsloth/Qwen3.8-27B-GGUF Qwen3.8-27B-Q4_1.gguf             # 17.5 GB
+vcode download                                       # pick, in a terminal
+vcode download --list                                # the models, and which are here
+vcode download hf.co/unsloth/Qwen3.8-27B-GGUF:Q4_1   # 17.5 GB
 ```
+
+Downloads go through `curl`, into the cache as `hf download` lays it out (so
+either goes on with what the other started), checked against the SHA-256 the
+hub gives. One stopped goes on where it was the next time. Gated or private
+repositories take the token of `hf auth login`, or `$HF_TOKEN`; `$HF_ENDPOINT`
+names a mirror.
 
 The mixture of experts suits an agent better: an agent's turn is many short
 prompts (tool results) and answers, and on an M2 Max the 35B-A3B processes

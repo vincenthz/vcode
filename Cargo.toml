@@ -20,6 +20,8 @@ globset = "0.4.21"
 ignore = "0.4.34"
 ratatui = "0.30.2"
 regex = "1.13.1"
+# checking the models downloaded (already built for the collective)
+cryptoxide = { version = "0.6.9", default-features = false, features = ["sha2"] }
 similar = "3.2.1"
 unicode-segmentation = "1.13.3"
 unicode-width = "0.2.3"
