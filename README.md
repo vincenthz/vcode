@@ -373,8 +373,15 @@ vcode sessions delete 20261210
 vcode sessions prune --older-than 30d --all-dirs
 ```
 
-Sessions on a vcode server (`--compute`) can't be resumed yet. See
-[docs/sessions.md](docs/sessions.md) for the design and what comes next.
+A session whose model runs on a vcode server (`--compute`) is kept there
+too: its tokens and the model's state, under the server's budget
+(`vcode serve --state-budget`, 32 GB by default), for this vcode's key
+only. Resuming it opens its conversation on that server, which reads it
+back at once; a server that hasn't it any more (evicted, another server,
+a session that went on elsewhere since) has the conversation written again
+from the events, as for another model. A server drops the sessions no one
+went on with for 30 days. See [docs/sessions.md](docs/sessions.md) for the
+design.
 
 ## Interface
 
@@ -438,7 +445,7 @@ tasks that start from then on. Sizes are tokens, or with `k` or `m`.
 | `src/json.rs` | a small JSON reader and writer, for the sessions' files |
 | `src/config.rs` | the configuration file (INI) |
 | `src/conv.rs` | conversations with the model, here (a chat on the engine) or on a server, and the saved system prompts |
-| `src/remote/` | vcode servers: the protocol (`wire`), a server's side (`server`, `serve`, `models`: what it has) and a client's (`client`, `pool`: the servers and where a conversation goes), the collective's files and commands (`member`, `cli`, and `setup`: `/collective` in the interface) |
+| `src/remote/` | vcode servers: the protocol (`wire`), a server's side (`server`, `serve`, `models`: what it has, `keep`: the clients' sessions it keeps) and a client's (`client`, `pool`: the servers and where a conversation goes), the collective's files and commands (`member`, `cli`, and `setup`: `/collective` in the interface) |
 | `src/prompt.rs` | the system prompts: agent, pilot, subagents |
 | `src/skills.rs` | the workspace's skills: found, their front matter read, loaded and listed |
 | `src/ui/mod.rs` | the ratatui interface: transcript, approvals, status |

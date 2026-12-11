@@ -214,6 +214,8 @@ pub struct Meta {
     pub parent: Option<Parent>,
     /// deleted by the user, kept for its forks
     pub deleted: bool,
+    /// the vcode server its model ran on last, which keeps it too
+    pub server: Option<String>,
     /// where it is: not saved
     pub dir: PathBuf,
 }
@@ -265,6 +267,7 @@ impl Meta {
         ])
         .with("parent", self.parent.as_ref().map(Parent::to_json))
         .with("deleted", self.deleted.then_some(true))
+        .with("server", self.server.as_deref())
     }
 
     fn from_json(v: &Value, dir: PathBuf) -> Option<Meta> {
@@ -289,6 +292,7 @@ impl Meta {
             cwd: s("cwd"),
             parent: v.get("parent").and_then(Parent::from_json),
             deleted: v.bool("deleted").unwrap_or(false),
+            server: v.str("server").map(str::to_string),
             dir,
         })
     }
@@ -308,7 +312,7 @@ impl Meta {
 
 /// `bytes` in `path`, through a temporary file renamed over it: never half
 /// written
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, bytes)?;
     fs::rename(&tmp, path)
@@ -602,6 +606,7 @@ impl Store {
             cwd: parent.cwd.clone(),
             parent: Some(at),
             deleted: false,
+            server: None,
             dir: dir.clone(),
         };
         let made = (|| -> std::io::Result<()> {
@@ -915,6 +920,7 @@ impl Recorder {
             cwd: self.cwd.to_string_lossy().into_owned(),
             parent: None,
             deleted: false,
+            server: None,
             dir: PathBuf::new(),
         });
         self.first_message = Some(first.to_string());
@@ -1063,6 +1069,17 @@ impl Recorder {
         let path = m.dir.join(format!("tokens.{n}.bivt"));
         if let Err(e) = write_atomic(&path, &t.to_bytes(TokenEncoding::Compact)) {
             self.failed("tokens", e);
+        }
+    }
+
+    /// The vcode server the session's model runs on, which keeps it too
+    pub fn set_server(&mut self, server: Option<&str>) {
+        let Some(m) = &mut self.meta else {
+            return;
+        };
+        if m.server.as_deref() != server {
+            m.server = server.map(str::to_string);
+            self.write_meta();
         }
     }
 

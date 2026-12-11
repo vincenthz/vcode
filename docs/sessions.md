@@ -389,18 +389,21 @@ has only the text. So the server keeps them, under its own budget
 (`vcode serve --state-budget`, in its own data directory), for the client that
 made them:
 
-- `Open` carries the session's id and level; with `full`, the server writes
-  the state as vcode does, under (client's key, session id), so that no other
+- `Session(id, level)` tells the server which session the conversation is
+  (a session begins with its first message, after the conversation is
+  opened); at `tokens` and `full`, the server writes the tokens (and the
+  state) as vcode does, under (client's key, session id), so that no other
   member of the collective can open it.
-- `Resume(id, tokens)` asks a server to go on with a session it has: it reads
-  the state back and checks it holds those tokens; if it hasn't it (evicted,
-  another server, not `full`), it says so, and the client opens a conversation
-  and has it written again from its events (as for another model).
+- `Resume(id, level, tokens)` asks a server to go on with a session it has:
+  it reads the state back and checks it holds those tokens; if it hasn't it
+  (evicted, another server, not `full`), it says so, and the client has the
+  conversation written again there from its events (`Write`, as for another
+  model).
 - The client records, in `meta.json`, which server had the session, and asks
   that one first.
 
-The protocol's version goes up to 3: a server of version 2 resumes
-conversations from their events only.
+The protocol's version goes up to 3; servers take clients of version 2,
+which ask none of it.
 
 ## Commands
 
@@ -646,6 +649,45 @@ the one before is kept.
   rebuilt the fork (2302 tokens) and it knew the two messages before.
   Inkling-2 on Metal gives no state to save (biv's `state_id`): its
   sessions keep their tokens only.
+
+### Stage 5, as built
+
+- **The protocol** (version 3, servers taking 2 and 3): `session {id?,
+  level}` (no reply: the server writes what it has at once), `resume {id,
+  level, tokens}` (`ok`, or an `error` saying why: not kept there, another
+  vocabulary, another number of tokens), `write {messages}` (biv's
+  `Chat::write` on the server; `ok`). A client of version 3 talks to
+  servers of version 3 only.
+- **The server** keeps sessions in `<data>/serve/sessions/<client's key>/<id>/`
+  (`meta.json`: model, vocabulary, level, tokens, updated; `tokens.bivt`;
+  `state/`) with its own `prefixes/`, the same code as vcode's
+  (`state::save`, `restore`, `trim`) under `vcode serve --state-budget`
+  (32 GB by default) across its clients. It writes after every change of
+  the conversation (a turn, a write, a clear, a resize, a reconfigure), the
+  tokens even when cleared (a compaction), so that its count is the
+  client's. Ids are checked (letters, digits, `-`, `_`): a client reaches
+  its own directory only. Sessions not updated for 30 days are deleted when
+  `vcode serve` starts. A level a later vcode sends that it doesn't know is
+  `tokens`, so that nothing is deleted by mistake.
+- **The client** tells the server of the session when it begins, after a
+  resume, a fork and `/session record`, and that it is no session's before
+  clearing to leave one (`/clear`, pilot mode, a resume), so that the
+  session left stays as kept. `meta.json` has `server`. A resume reopens
+  the main conversation on that server if it is another one (a slot free
+  there), asks it for the session with `meta.json`'s `tokens`, and writes
+  the conversation again there when it can't: a session that went on
+  elsewhere since (here, another server) has another number of tokens.
+  `/session record none` deletes the server's copy. Forks and rewinds of a
+  session on a server are written again from the events, as for another
+  model; `forkable` no longer refuses them.
+- **Measured** (Qwen3.5-4B, a server on this machine, a collective and its
+  relay on 127.0.0.1): resumed from the server's state in 0.6 s (2140
+  tokens, 33 processed for the next message); the server's copy deleted,
+  the conversation written again there (0.9 s), then read back the next
+  time; going on here (written again: its tokens were the server's), then
+  on the server again (another number of tokens: written again). The
+  protocol and the store are tested over TCP with a real model
+  (`remote_sessions_kept`, `--ignored`).
 
 ## Prior art
 

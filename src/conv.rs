@@ -28,6 +28,8 @@ use biv::state::{Checkpoint, Rows};
 use biv::tokenizer::{TokenId, Tokenizer};
 use biv::transcript::Transcript;
 
+use crate::session::Level;
+
 use crate::state;
 
 /// What is given to the model
@@ -152,9 +154,22 @@ pub trait Conversation {
     /// writes them, and processed, without generating (see biv's
     /// `Chat::write`): the tokens processed
     fn write(&mut self, _messages: &[Message]) -> Result<usize, Error> {
-        Err(Error::Other(
-            "a conversation on a vcode server can't be written yet".into(),
-        ))
+        Err(Error::Other("this conversation can't be written".into()))
+    }
+
+    /// The session it is kept as on its vcode server, from now on: `id` at
+    /// `level`, or none. Nothing here, where vcode keeps it.
+    fn keep(&mut self, _id: Option<&str>, _level: Level) {}
+
+    /// The conversation replaced by the session `id`'s, as its vcode server
+    /// keeps it, if it has `tokens` tokens there; kept at `level` from then
+    fn resume_kept(&mut self, _id: &str, _level: Level, _tokens: usize) -> Result<(), Error> {
+        Err(Error::Other("not on a vcode server".into()))
+    }
+
+    /// The vcode server it is on, as shown: None here
+    fn server(&self) -> Option<&str> {
+        None
     }
 
     /// What its state in parts depends on (see biv's `Engine::state_id`):
@@ -561,12 +576,14 @@ pub trait Remote: Send + Sync {
     fn model(&self, wanted: &str, strict: bool, wait: Duration) -> Result<RemoteModel, String>;
 
     /// A conversation with `opts` on the server best placed to take it,
-    /// running `model` (its `-m` name, its file's or its GGUF's name)
+    /// running `model` (its `-m` name, its file's or its GGUF's name):
+    /// `prefer` first, if it can
     fn open(
         &self,
         model: &str,
         opts: ChatOptions,
         sampling: SamplerConfig,
+        prefer: Option<&str>,
     ) -> Result<(Box<dyn Conversation + Send>, Opened), String>;
 
     /// Conversations the servers of `model` could take now, as last seen

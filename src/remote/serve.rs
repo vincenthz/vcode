@@ -37,6 +37,10 @@ longest first).
                           [default: three quarters of this machine's]
       --slots <n>         conversations at the same time at most, each with
                           its own session in memory [default: 4]
+      --state-budget <size>
+                          bytes of the model's state kept of the clients'
+                          sessions, so that they resume at once, e.g. 64g
+                          [default: 32g; 0 keeps their tokens only]
   -c, --ctx <n>           tokens of context of a conversation at most
                           [default: 256k, at most the model's]
       --temp <f>          sampling temperature [default: the model's]
@@ -105,6 +109,10 @@ pub fn serve(args: &[String]) -> Result<()> {
             temperature: None,
             idle: Duration::from_secs(600),
             memory: crate::physical_memory().map_or(u64::MAX, |m| m / 4 * 3),
+            keep: Some(super::keep::Store {
+                root: crate::sandbox::data_dir().join("serve"),
+                budget: crate::state::DEFAULT_BUDGET,
+            }),
         },
     };
     let s = &mut o.server;
@@ -124,6 +132,14 @@ pub fn serve(args: &[String]) -> Result<()> {
             "--memory" => {
                 let v = val()?;
                 s.memory = parse_size(&v).ok_or_else(|| format!("--memory: invalid size '{v}'"))?
+            }
+            "--state-budget" => {
+                let v = val()?;
+                let b = crate::state::parse_size(&v)
+                    .ok_or_else(|| format!("--state-budget: invalid size '{v}'"))?;
+                if let Some(k) = &mut s.keep {
+                    k.budget = b;
+                }
             }
             "--slots" => {
                 s.slots = val()?.parse().map_err(|_| "--slots: a number")?;
@@ -161,6 +177,15 @@ fn run(dirs: &Dirs, o: Options) -> Result<()> {
     let node = dirs.start(Side::Server, None)?;
     let name = node.name().to_string();
     let s = &o.server;
+    if let Some(k) = &s.keep {
+        let n = k.prune(super::keep::KEPT_DAYS);
+        if n > 0 {
+            log(&format!(
+                "{n} session(s) no client went on with for {} days deleted",
+                super::keep::KEPT_DAYS
+            ));
+        }
+    }
     let server = Server::start(s.clone(), Some(Box::new(|s: String| log(&s))));
     for spec in &o.models {
         server.preload(spec)?;
@@ -189,9 +214,10 @@ fn run(dirs: &Dirs, o: Options) -> Result<()> {
             }
             let chat = inc.service == wire::CHAT;
             let who = inc.peer.name.clone();
+            let client = inc.peer.key.to_string();
             sc.spawn(move || {
                 let stream = inc.stream;
-                let r = server.serve(&who, &stream, &stream);
+                let r = server.serve(&who, &client, &stream, &stream);
                 if chat {
                     match r {
                         Ok(()) => log(&format!("{who}: conversation over")),

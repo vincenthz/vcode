@@ -729,6 +729,7 @@ fn session<'m>(
             }
             Cmd::Context { text, shell } => agent.add_carry(text, shell, false),
             Cmd::Clear => {
+                agent.leave_server();
                 agent.clear();
                 agent.carry.clear();
                 agent.new_session();
@@ -745,6 +746,7 @@ fn session<'m>(
             }
             Cmd::Pilot(on) => {
                 agent.worker.stop.store(false, Ordering::SeqCst);
+                agent.leave_server();
                 agent.switch(on);
                 agent.new_session();
                 let _ = tx.send(Msg::Pilot(agent.pilot));
@@ -802,7 +804,7 @@ fn open<'m>(
             .map(|(c, o)| (Box::new(c) as Box<dyn Conversation + 'm>, o))
             .map_err(|e| e.to_string()),
         (None, Some(r)) => r
-            .open(model, opts, sampling)
+            .open(model, opts, sampling, None)
             .map(|(c, o)| (c as Box<dyn Conversation + 'm>, o)),
         (None, None) => Err("no model here, and no vcode server".into()),
     }
@@ -1856,7 +1858,7 @@ impl<'m> Worker<'m> {
         if place == Place::Server
             && let Some(r) = remote
         {
-            match r.open(&self.model, opts.clone(), sampling.clone()) {
+            match r.open(&self.model, opts.clone(), sampling.clone(), None) {
                 Ok((c, o)) => {
                     self.info(format!("working on {}", o.place));
                     return Ok((c, o));
@@ -2038,6 +2040,7 @@ impl Agent<'_> {
             log.level() != Level::None
         };
         if began {
+            self.tell_server();
             self.snapshot(None);
         }
         // where it goes in the conversation: a rewind goes back there
@@ -2195,7 +2198,7 @@ const TITLE_CONTEXT: usize = 8192;
 
 /// The model's vocabulary, as sessions record it: a session's tokens read
 /// the same with any model of the same
-fn vocab_id(tok: &Tokenizer) -> String {
+pub fn vocab_id(tok: &Tokenizer) -> String {
     let n = tok.n_vocab();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for id in 0..n {
@@ -2422,11 +2425,6 @@ impl Agent<'_> {
                 return Err("nothing yet: the session begins with your first message".into());
             }
         };
-        if self.chat.transcript().is_none() {
-            return Err(
-                "this needs the model here, not on a vcode server (--compute local)".into(),
-            );
-        }
         Ok((
             meta,
             log.events(),
@@ -2489,6 +2487,7 @@ impl Agent<'_> {
                 _ => self.save_state(),
             }
         }
+        self.tell_server();
         self.worker.info(format!(
             "forked: the conversation goes on in session {id}, \"{title}\"; session {} is kept as it was (/resume {})",
             meta.id, meta.id
@@ -2705,7 +2704,29 @@ impl Agent<'_> {
         self.state = None;
         self.state_failed = false;
         self.segment = 0;
+        self.tell_server();
         self.session_shown();
+    }
+
+    /// The vcode server the conversation is on told it is no session's
+    /// anymore: what it keeps of the session going on stays as it is, when
+    /// the conversation is cleared to leave it
+    fn leave_server(&mut self) {
+        self.chat.keep(None, Level::None);
+    }
+
+    /// The session going on told to the vcode server the conversation is
+    /// on, which keeps it from then on, and that server recorded with it
+    fn tell_server(&mut self) {
+        let (id, level) = {
+            let log = self.worker.log.lock();
+            (log.id().map(str::to_string), log.level())
+        };
+        self.chat.keep(id.as_deref(), level);
+        let server = self.chat.server().map(str::to_string);
+        if server.is_some() {
+            self.worker.log.lock().set_server(server.as_deref());
+        }
     }
 
     /// `/session record LEVEL`: how much of the session is kept from now on
@@ -2713,6 +2734,7 @@ impl Agent<'_> {
         let t = self.chat.transcript();
         let mut log = self.worker.log.lock();
         let old = log.level();
+        let id = log.id().map(str::to_string);
         log.set_level(level, t.as_ref());
         let began = log.began();
         let error = log.take_error();
@@ -2751,6 +2773,11 @@ impl Agent<'_> {
         if let Some(e) = error {
             self.worker.send(Msg::Error(e));
         }
+        // what a vcode server keeps of it goes too, at the level none
+        if level == Level::None {
+            self.chat.keep(id.as_deref(), Level::None);
+        }
+        self.tell_server();
         self.session_shown();
     }
 
@@ -2821,30 +2848,13 @@ impl Agent<'_> {
         self.session_shown();
     }
 
-    /// Go on with the session `query` names: its transcript shown again,
-    /// its settings back (but those `given` on the command line), its
-    /// conversation processed again. The session going on is kept, as
-    /// saved.
-    /// The conversation of session `id`, made with `spec` (`other`, its
-    /// tokens this model's no more) or without tokens, written for this
-    /// model from its `messages` and processed: what it is saved as from
-    /// now on. Cleared if that fails.
-    fn rewrite(
-        &mut self,
-        id: &str,
-        spec: &str,
-        other: bool,
-        messages: &[Message],
-        dir: &std::path::Path,
-    ) {
+    /// The conversation of session `id` written for this model from its
+    /// `messages` and processed (`why`: what it was made with, as said):
+    /// what it is saved as from now on. Cleared if that fails.
+    fn rewrite(&mut self, id: &str, why: &str, messages: &[Message], dir: &std::path::Path) {
         let tx = self.worker.tx.clone();
         let _ = tx.send(Msg::Info(format!(
-            "session {id}{}: its {} messages written again for this model",
-            if other {
-                format!(" was made with {spec}")
-            } else {
-                " has no tokens".into()
-            },
+            "session {id}{why}: its {} messages written again for this model",
             messages.len()
         )));
         let _ = tx.send(Msg::Status(format!(
@@ -2879,6 +2889,11 @@ impl Agent<'_> {
         }
     }
 
+    /// Go on with the session `query` names: its transcript shown again,
+    /// its settings back (but those `given` on the command line), its
+    /// conversation read back (here, or on the vcode server that keeps
+    /// it), processed again, or written again. The session going on is
+    /// kept, as saved.
     fn resume(&mut self, query: &str, given: Given) {
         let fail = |w: &Worker, e: String| w.send(Msg::Error(e));
         let (store, cwd, headless) = {
@@ -2904,18 +2919,15 @@ impl Agent<'_> {
         };
         let (spec, vocab_then) = session::model_of(&saved.events);
         let spec = spec.unwrap_or(&saved.meta.model).to_string();
-        let Some(vocab) = self.vocab.clone() else {
-            return fail(
-                &self.worker,
-                format!(
-                    "session {id}: going on with it needs the model here, not on a vcode server (--compute local)"
-                ),
-            );
+        // on a vcode server: as the server keeps it, else written again there
+        let remote = self.vocab.is_none();
+        let other = match &self.vocab {
+            Some(v) => vocab_then != Some(v.as_str()),
+            None => spec != self.model_spec,
         };
         // another model's tokens, or none (its model ran on a vcode server):
         // its conversation written again for this one, from its events
-        let other = vocab_then != Some(vocab.as_str());
-        let tokens = saved.tokens.as_ref().filter(|_| !other);
+        let tokens = saved.tokens.as_ref().filter(|_| !other && !remote);
         let messages = match tokens {
             Some(_) => Vec::new(),
             None => session::messages(&saved.events),
@@ -2924,9 +2936,11 @@ impl Agent<'_> {
             Some(t) => t.len(),
             None => {
                 let texts = session::message_texts(&messages);
-                self.chat.n_system()
+                let written = self.chat.n_system()
                     + self.chat.count(&texts).into_iter().sum::<usize>()
-                    + messages.len() * MESSAGE_OVERHEAD
+                    + messages.len() * MESSAGE_OVERHEAD;
+                // as kept on the server
+                written.max(if remote { saved.meta.tokens } else { 0 })
             }
         };
         let s = session::last_settings(&saved.events);
@@ -2969,9 +2983,30 @@ impl Agent<'_> {
 
         // the conversation going on set aside, this one's settings
         let tx = self.worker.tx.clone();
+        self.leave_server();
         self.clear();
         self.carry.clear();
         self.worker.seen.clear();
+        // on the server that keeps it, if this one isn't
+        if remote
+            && let Some(s) = saved.meta.server.as_deref()
+            && self.chat.server() != Some(s)
+            && let Some(r) = self.worker.remote.get()
+        {
+            let _ = tx.send(Msg::Status(format!("opening a conversation on {s}")));
+            let opened = r.open(
+                &self.worker.model,
+                self.chat.opts().clone(),
+                self.worker.sampling.clone(),
+                Some(s),
+            );
+            if let Ok((c, _)) = opened
+                && c.server() == Some(s)
+            {
+                self.chat = c;
+            }
+            let _ = tx.send(Msg::Status(String::new()));
+        }
         if pilot != self.pilot {
             let opts = main_options(
                 &self.base,
@@ -3019,10 +3054,42 @@ impl Agent<'_> {
         self.state_failed = false;
         let dir = saved.meta.dir.clone();
         let mut read = false;
-        if tokens.is_none() {
+        if remote && !other && saved.meta.level != Level::None {
+            let server = self.chat.server().unwrap_or("the server").to_string();
+            let _ = tx.send(Msg::Status(format!("asking {server} for session {id}")));
+            match self
+                .chat
+                .resume_kept(&id, saved.meta.level, saved.meta.tokens)
+            {
+                Ok(()) => {
+                    let _ = tx.send(Msg::Info(format!(
+                        "session {id} resumed on {server} in {:.1}s ({} tokens)",
+                        t.elapsed().as_secs_f64(),
+                        self.chat.n_tokens()
+                    )));
+                    read = true;
+                }
+                Err(e) => {
+                    let _ = tx.send(Msg::Info(format!("session {id} on {server}: {e}")));
+                }
+            }
+            let _ = tx.send(Msg::Status(String::new()));
+        }
+        let rewritten = tokens.is_none() && !read;
+        if rewritten {
             // what it was made with goes
             read = true;
-            self.rewrite(&id, &spec, other, &messages, &dir);
+            let why = if spec != self.model_spec {
+                format!(" was made with {spec}")
+            } else if remote {
+                // the server said why
+                String::new()
+            } else if vocab_then.is_none() {
+                " ran on a vcode server".into()
+            } else {
+                " has no tokens".into()
+            };
+            self.rewrite(&id, &why, &messages, &dir);
         }
         if let Some(tokens) = tokens
             && saved.meta.level == Level::Full
@@ -3126,14 +3193,17 @@ impl Agent<'_> {
             .int("t")
             .map_or_else(|| "an earlier day".into(), |t| session::date(t as u64));
         let now = session::date(session::now_ms());
-        let rewritten = tokens.is_none();
         if rewritten {
             self.add_carry(
                 format!(
                     "(Note from the system: this conversation started on {then} UTC{}, and goes on now, \
                      on {now} UTC, with you. The project may have changed since, such as its files, \
                      its git branch or its instructions.)",
-                    if other { ", with another model" } else { "" }
+                    if spec != self.model_spec {
+                        ", with another model"
+                    } else {
+                        ""
+                    }
                 ),
                 None,
                 false,
@@ -3153,6 +3223,7 @@ impl Agent<'_> {
         if let Some(n) = shrink {
             self.resize(false, n);
         }
+        self.tell_server();
     }
 }
 

@@ -13,6 +13,11 @@
 //! conversation has held it for [`Options::idle`], or sooner when another
 //! needs its memory, the one unused the longest first. Those `-m` named
 //! are loaded at the start and kept.
+//!
+//! A conversation told which session of its client it is
+//! ([`Request::Session`]) is saved after each change, in the server's
+//! [`keep::Store`], and a later one of that client can go on with it
+//! ([`Request::Resume`]).
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -26,9 +31,11 @@ use biv::chat::Event;
 use biv::engine::Engine;
 use biv::tokenizer::Tokenizer;
 
+use super::keep::{self, Kept};
 use super::models::{self, Available, size};
 use super::wire::{self, Info, Load, Reply, Request, State};
 use crate::conv::{self, Conversation, Local, LocalChat, Prefixes};
+use crate::session::Level;
 
 /// How often idle models are looked for
 const REAP: Duration = Duration::from_secs(1);
@@ -51,6 +58,8 @@ pub struct Options {
     pub idle: Duration,
     /// bytes of models loaded at most
     pub memory: u64,
+    /// where the clients' sessions are kept: not kept if None
+    pub keep: Option<keep::Store>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -89,6 +98,8 @@ enum Phase {
 struct Ready {
     engine: Handle,
     tok: Arc<Tokenizer>,
+    /// its vocabulary, as sessions record it
+    vocab: Arc<str>,
     prefixes: Prefixes,
     /// dropped: the model's thread ends
     _stop: Sender<()>,
@@ -99,6 +110,7 @@ pub struct Lease {
     host: Arc<Host>,
     engine: Handle,
     tok: Arc<Tokenizer>,
+    vocab: Arc<str>,
     prefixes: Prefixes,
 }
 
@@ -344,6 +356,7 @@ impl Server {
                         host: host.clone(),
                         engine: r.engine.clone(),
                         tok: r.tok.clone(),
+                        vocab: r.vocab.clone(),
                         prefixes: r.prefixes.clone(),
                     };
                     st.leases += 1;
@@ -462,6 +475,7 @@ impl Server {
         let mut ready = false;
         let result = crate::agent::with_model(&a.spec, self.opts.cpu, None, &|_| {}, |m| {
             let tok = m.tok.clone();
+            let vocab: Arc<str> = crate::agent::vocab_id(&tok).into();
             batch::serve(m.engine.as_ref(), &BatchOptions::default(), |h| {
                 let (stop, stopped) = channel::<()>();
                 *lock(&self.place) = h.description();
@@ -470,6 +484,7 @@ impl Server {
                     st.phase = Phase::Ready(Ready {
                         engine: h.clone(),
                         tok,
+                        vocab,
                         prefixes: Prefixes::default(),
                         _stop: stop,
                     });
@@ -530,11 +545,12 @@ impl Server {
         mix(&mut r.1, answer);
     }
 
-    /// The requests of a stream of `who`, until it ends: its two halves, read
-    /// on another thread
+    /// The requests of a stream of `who` (whose key is `client`), until it
+    /// ends: its two halves, read on another thread
     pub fn serve(
         self: &Arc<Self>,
         who: &str,
+        client: &str,
         reader: impl Read + Send,
         mut writer: impl Write,
     ) -> io::Result<()> {
@@ -571,12 +587,15 @@ impl Server {
             });
             let next = || rx.recv().ok().transpose();
             match next()? {
-                Some(Request::Hello { version }) if version == wire::VERSION => {
+                Some(Request::Hello { version })
+                    if (wire::OLDEST..=wire::VERSION).contains(&version) =>
+                {
                     send(&mut writer, &Reply::Hello(self.info()))?
                 }
                 Some(Request::Hello { version }) => {
                     let why = format!(
-                        "protocol version {version}, this server speaks {}",
+                        "protocol version {version}, this server speaks {} to {}",
+                        wire::OLDEST,
                         wire::VERSION
                     );
                     send(&mut writer, &Reply::Busy(why))?;
@@ -639,6 +658,15 @@ impl Server {
             };
             let c = &mut chat;
             let mut turns = 0;
+            // the session it is kept as
+            let mut kept: Option<Kept> = None;
+            let save = |c: &LocalChat<'_>, kept: &mut Option<Kept>| {
+                if let (Some(store), Some(k)) = (&self.opts.keep, kept.as_mut())
+                    && let Err(e) = store.save(c, k, &a.spec, &lease.vocab)
+                {
+                    self.log(format!("{who}: session {}: {e}", k.id()));
+                }
+            };
             while let Some(req) = next()? {
                 let input = match &req {
                     Request::User(t) => Some(conv::Input::User(t)),
@@ -650,6 +678,7 @@ impl Server {
                     let reply = self.turn(c, input, &mut writer, &|| {
                         stop.load(Ordering::SeqCst) >= turns
                     })?;
+                    save(c, &mut kept);
                     send(&mut writer, &reply)?;
                     continue;
                 }
@@ -669,21 +698,84 @@ impl Server {
                         continue;
                     }
                     Request::Clear => match c.clear() {
-                        Ok(()) => Reply::Ok(None, state(c)),
+                        Ok(()) => {
+                            save(c, &mut kept);
+                            Reply::Ok(None, state(c))
+                        }
                         Err(e) => error(e, state(c)),
                     },
                     Request::Resize(n) => match c.resize(n.min(a.max_context)) {
-                        Ok(()) => Reply::Ok(None, state(c)),
+                        Ok(()) => {
+                            save(c, &mut kept);
+                            Reply::Ok(None, state(c))
+                        }
                         Err(e) => error(e, state(c)),
                     },
                     Request::Reconfigure(o) => {
                         let mut o = *o;
                         o.context = c.opts().context;
                         match c.reconfigure(o) {
-                            Ok(opened) => Reply::Ok(Some(opened), state(c)),
+                            Ok(opened) => {
+                                save(c, &mut kept);
+                                Reply::Ok(Some(opened), state(c))
+                            }
                             Err(e) => error(e, state(c)),
                         }
                     }
+                    Request::Session { id, level } => {
+                        let Some(store) = &self.opts.keep else {
+                            continue;
+                        };
+                        // one of a later vcode: what is kept stays
+                        let level = Level::parse(&level).unwrap_or(Level::Tokens);
+                        match store.keep(client, id.as_deref(), level, kept.take()) {
+                            Ok(k) => kept = k,
+                            Err(e) => self.log(format!("{who}: {e}")),
+                        }
+                        // what it has so far, at once
+                        save(c, &mut kept);
+                        continue;
+                    }
+                    Request::Resume { id, level, tokens } => {
+                        let level = Level::parse(&level).unwrap_or(Level::Tokens);
+                        let resumed = match &self.opts.keep {
+                            None => Err("that server keeps no sessions".to_string()),
+                            Some(store) => {
+                                store.resume(c, client, (&id, level, tokens), &lease.vocab)
+                            }
+                        };
+                        match resumed {
+                            Ok((k, read)) => {
+                                self.log(format!(
+                                    "{who}: session {id} resumed ({tokens} tokens{})",
+                                    if read { ", its state read back" } else { "" }
+                                ));
+                                kept = Some(k);
+                                if !read {
+                                    save(c, &mut kept);
+                                }
+                                Reply::Ok(None, state(c))
+                            }
+                            Err(e) => {
+                                // as it was, or empty: then from its system prompt
+                                if c.n_past() < c.n_system() {
+                                    let _ = c.clear();
+                                }
+                                Reply::Error {
+                                    context_full: false,
+                                    message: e,
+                                    state: state(c),
+                                }
+                            }
+                        }
+                    }
+                    Request::Write(messages) => match c.write(&messages) {
+                        Ok(_) => {
+                            save(c, &mut kept);
+                            Reply::Ok(None, state(c))
+                        }
+                        Err(e) => error(e, state(c)),
+                    },
                     Request::User(_) | Request::Tools(_) | Request::Stop => {
                         unreachable!("handled above")
                     }

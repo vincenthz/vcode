@@ -14,11 +14,18 @@
 //!
 //! What the server keeps of the conversation's size comes back with every
 //! reply that ends a request ([`State`]), so the client always knows it.
+//!
+//! Version 3 has the server keep the client's sessions: a conversation is
+//! told which session it is ([`Request::Session`]), and the server saves
+//! its tokens and state after each change, as vcode does here; a
+//! [`Request::Resume`] reads them back, and [`Request::Write`] writes a
+//! conversation from its messages when the server hasn't it. Servers take
+//! clients of version 2 too, which don't ask for any of it.
 
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
-use biv::chat::{ChatOptions, ReasoningEffort, ToolCall, TurnStats};
+use biv::chat::{Answer, ChatOptions, Message, ReasoningEffort, ToolCall, TurnStats};
 use biv::sampler::SamplerConfig;
 use collective::msgpack::{self, Bad, Fields, Map, R, Reader, Writer};
 
@@ -26,7 +33,9 @@ use super::models::Available;
 use crate::conv::Opened;
 
 /// Of the protocol
-pub const VERSION: u64 = 2;
+pub const VERSION: u64 = 3;
+/// The oldest a server takes
+pub const OLDEST: u64 = 2;
 
 /// The service's stream names
 pub const CHAT: &str = "chat";
@@ -136,6 +145,21 @@ pub enum Request {
     Resize(usize),
     Reconfigure(Box<ChatOptions>),
     Status,
+    /// the conversation is the session `id` of the client, kept at `level`
+    /// (`full`, `tokens`, `none`) from now on; none: not kept. No reply.
+    Session {
+        id: Option<String>,
+        level: String,
+    },
+    /// the conversation replaced by the session `id`'s, as kept, if it has
+    /// `tokens` tokens; then kept at `level`
+    Resume {
+        id: String,
+        level: String,
+        tokens: usize,
+    },
+    /// messages written after the conversation, without generating
+    Write(Vec<Message>),
 }
 
 /// From the server
@@ -279,6 +303,44 @@ fn read_call(m: &Map<'_>) -> R<ToolCall> {
     Ok(ToolCall {
         name: m.req("name")?,
         arguments,
+    })
+}
+
+impl msgpack::Write for Nested<'_, Message> {
+    fn write(&self, w: &mut Writer) {
+        match self.0 {
+            Message::User(text) => {
+                Fields::new(w).field("k", "user").field("text", text);
+            }
+            Message::Results(texts) => {
+                Fields::new(w).field("k", "results").field("texts", texts);
+            }
+            Message::Answer(a) => {
+                let calls: Vec<Nested<'_, ToolCall>> = a.calls.iter().map(Nested).collect();
+                Fields::new(w)
+                    .field("k", "answer")
+                    .field("reasoning", &a.reasoning)
+                    .field("text", &a.text)
+                    .field("calls", &calls);
+            }
+        }
+    }
+}
+
+fn read_message(m: &Map<'_>) -> R<Message> {
+    let k: String = m.req("k")?;
+    Ok(match k.as_str() {
+        "user" => Message::User(m.req("text")?),
+        "results" => Message::Results(m.or_default("texts")?),
+        "answer" => {
+            let calls: Vec<Map<'_>> = m.or_default("calls")?;
+            Message::Answer(Answer {
+                reasoning: m.or_default("reasoning")?,
+                text: m.or_default("text")?,
+                calls: calls.iter().map(read_call).collect::<R<_>>()?,
+            })
+        }
+        _ => return Err(Bad),
     })
 }
 
@@ -455,6 +517,17 @@ impl Request {
                 m.field("opts", &Nested(o.as_ref()));
             }),
             Request::Status => message("status", |_| {}),
+            Request::Session { id, level } => message("session", |m| {
+                m.opt("id", id).field("level", level);
+            }),
+            Request::Resume { id, level, tokens } => message("resume", |m| {
+                m.field("id", id)
+                    .field("level", level)
+                    .field("tokens", &u(*tokens));
+            }),
+            Request::Write(messages) => message("write", |m| {
+                m.field("messages", &messages.iter().map(Nested).collect::<Vec<_>>());
+            }),
         }
     }
 
@@ -481,6 +554,21 @@ impl Request {
             "resize" => Request::Resize(us(m.req("context"))?),
             "reconfigure" => Request::Reconfigure(Box::new(read_options(&m.req("opts")?)?)),
             "status" => Request::Status,
+            "session" => Request::Session {
+                id: m.opt("id")?,
+                level: m.req("level")?,
+            },
+            "resume" => Request::Resume {
+                id: m.req("id")?,
+                level: m.req("level")?,
+                tokens: us(m.req("tokens"))?,
+            },
+            "write" => Request::Write(
+                m.or_default::<Vec<Map<'_>>>("messages")?
+                    .iter()
+                    .map(read_message)
+                    .collect::<R<_>>()?,
+            ),
             _ => return Err(Bad),
         })
     }
@@ -623,6 +711,32 @@ mod tests {
             Request::Resize(1 << 20),
             Request::Reconfigure(Box::new(opts())),
             Request::Status,
+            Request::Session {
+                id: Some("20261210-143012-k3f9".into()),
+                level: "full".into(),
+            },
+            Request::Session {
+                id: None,
+                level: "none".into(),
+            },
+            Request::Resume {
+                id: "20261210-143012-k3f9".into(),
+                level: "tokens".into(),
+                tokens: 77_000,
+            },
+            Request::Write(vec![
+                Message::User("hi".into()),
+                Message::Answer(Answer {
+                    reasoning: "hm".into(),
+                    text: String::new(),
+                    calls: vec![ToolCall {
+                        name: "read_file".into(),
+                        arguments: vec![("path".into(), "a.rs".into())],
+                    }],
+                }),
+                Message::Results(vec!["fn main() {}".into()]),
+                Message::Answer(Answer::default()),
+            ]),
         ];
         for r in all {
             let back = Request::decode(&r.encode()).expect("decodes");
