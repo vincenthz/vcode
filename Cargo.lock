@@ -83,7 +83,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 [[package]]
 name = "biv"
 version = "0.1.0"
-source = "git+https://github.com/vincenthz/biv#29c19358b499102cbeaa78656fa89c4f79736f16"
+source = "git+https://github.com/vincenthz/biv#e596bc7b66574b70df8107d7eb1e3027a86b799c"
 dependencies = [
  "libm",
  "objc2",
@@ -96,7 +96,7 @@ dependencies = [
 [[package]]
 name = "biv-cli"
 version = "0.1.0"
-source = "git+https://github.com/vincenthz/biv#29c19358b499102cbeaa78656fa89c4f79736f16"
+source = "git+https://github.com/vincenthz/biv#e596bc7b66574b70df8107d7eb1e3027a86b799c"
 dependencies = [
  "biv",
  "ctrlc",
@@ -339,7 +339,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "11247e6c4f83c2b15748f4873805483deaa2bbc855e773817c07a9f987f55c62"
 dependencies = [
  "dispatch2",
- "nix 0.32.0",
+ "nix 0.31.4",
  "windows-sys",
 ]
 
@@ -884,18 +884,6 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "memoffset",
-]
-
-[[package]]
-name = "nix"
-version = "0.32.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
-dependencies = [
- "bitflags 2.13.2",
- "cfg-if",
- "cfg_aliases",
- "libc",
 ]
 
 [[package]]

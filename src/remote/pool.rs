@@ -312,6 +312,7 @@ impl Remote for Pool {
         model: &str,
         opts: ChatOptions,
         sampling: SamplerConfig,
+        prefer: Option<&str>,
     ) -> std::result::Result<(Box<dyn Conversation + Send>, Opened), String> {
         let mut candidates: Vec<Seen> = self
             .servers()
@@ -329,11 +330,14 @@ impl Remote for Pool {
         if candidates.is_empty() {
             return Err(self.none_runs(model));
         }
-        // the model loaded first: no wait
+        // the one preferred (that has the session), then the model loaded
+        // first: no wait
+        let preferred = |s: &Seen| Some(s.name.as_str()) == prefer;
         let loaded = |s: &Seen| s.has(model).is_some_and(|a| a.loaded);
         candidates.sort_by(|a, b| {
-            loaded(b)
-                .cmp(&loaded(a))
+            preferred(b)
+                .cmp(&preferred(a))
+                .then(loaded(b).cmp(&loaded(a)))
                 .then(b.speed().total_cmp(&a.speed()))
         });
         let mut why = Vec::new();
@@ -341,9 +345,10 @@ impl Remote for Pool {
             let attempt = (|| {
                 let failed = |e: String| OpenError::Failed(crate::conv::Error::Other(e));
                 let (mut r, mut w) = self.connect(&s.key, wire::CHAT).map_err(failed)?;
-                client::hello(&mut r, &mut w).map_err(OpenError::Failed)?;
+                let info = client::hello(&mut r, &mut w).map_err(OpenError::Failed)?;
                 RemoteChat::open(
                     s.name.clone(),
+                    info.version,
                     Box::new(r),
                     Box::new(w),
                     model,

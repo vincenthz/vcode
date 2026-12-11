@@ -160,7 +160,7 @@ fn home() -> PathBuf {
 }
 
 /// Where vcode keeps its VMs and what it knows of each work directory
-fn data_dir() -> PathBuf {
+pub(crate) fn data_dir() -> PathBuf {
     match std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()) {
         Some(d) => PathBuf::from(d).join("vcode"),
         None => home().join(".local/share/vcode"),
@@ -172,7 +172,7 @@ pub fn sq(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-fn fnv(s: &str) -> u64 {
+pub(crate) fn fnv(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
         (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
     })
@@ -180,7 +180,7 @@ fn fnv(s: &str) -> u64 {
 
 /// A name for the project at `local`: its directory's name, and a hash of
 /// its path, so that two projects of the same name don't share one
-fn project_id(local: &Path) -> String {
+pub(crate) fn project_id(local: &Path) -> String {
     let name: String = local
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

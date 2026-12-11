@@ -7,11 +7,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use biv::chat::{ChatOptions, Event, TurnStats};
+use biv::chat::{ChatOptions, Event, Message, TurnStats};
 use biv::sampler::SamplerConfig;
 
 use super::wire::{self, Info, Reply, Request, State};
 use crate::conv::{self, Conversation, Opened};
+use crate::session::Level;
 
 /// How often a turn checks whether it was stopped
 const STOP_POLL: Duration = Duration::from_millis(30);
@@ -29,6 +30,10 @@ pub struct RemoteChat {
     reply: Option<(bool, usize)>,
     /// the stream failed: everything fails from then on
     lost: Option<String>,
+    /// the session the server keeps it as, as last told
+    kept: Option<(String, Level)>,
+    /// the server's protocol version
+    version: u64,
 }
 
 fn send(w: &Writer, r: &Request) -> io::Result<()> {
@@ -83,6 +88,7 @@ impl RemoteChat {
     /// whose hello is done
     pub fn open(
         server: String,
+        version: u64,
         mut reader: Box<dyn Read + Send>,
         writer: Box<dyn Write + Send>,
         model: &str,
@@ -108,6 +114,8 @@ impl RemoteChat {
                     state,
                     reply: None,
                     lost: None,
+                    kept: None,
+                    version,
                 };
                 chat.sync();
                 Ok((chat, opened))
@@ -167,6 +175,17 @@ impl RemoteChat {
             Ok(r) => Ok(r),
             Err(e) => Err(self.lost(e)),
         }
+    }
+
+    /// Whether the server keeps sessions and writes conversations: from
+    /// version 3
+    fn sessions(&self) -> Result<(), conv::Error> {
+        if self.version < 3 {
+            return Err(conv::Error::Other(
+                "an older vcode serves there, which keeps no sessions".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// A request answered by `ok`
@@ -294,6 +313,44 @@ impl Conversation for RemoteChat {
 
     fn resize(&mut self, context: usize) -> Result<(), conv::Error> {
         self.done(&Request::Resize(context)).map(|_| ())
+    }
+
+    fn write(&mut self, messages: &[Message]) -> Result<usize, conv::Error> {
+        self.sessions()?;
+        let before = self.state.n_tokens;
+        self.done(&Request::Write(messages.to_vec()))?;
+        Ok(self.state.n_tokens.saturating_sub(before))
+    }
+
+    fn keep(&mut self, id: Option<&str>, level: Level) {
+        let now = id.map(|id| (id.to_string(), level));
+        if self.version < 3 || now == self.kept || self.check().is_err() {
+            return;
+        }
+        let req = Request::Session {
+            id: id.map(str::to_string),
+            level: level.name().into(),
+        };
+        if let Err(e) = send(&self.writer, &req) {
+            self.lost(e);
+            return;
+        }
+        self.kept = now;
+    }
+
+    fn resume_kept(&mut self, id: &str, level: Level, tokens: usize) -> Result<(), conv::Error> {
+        self.sessions()?;
+        self.done(&Request::Resume {
+            id: id.to_string(),
+            level: level.name().into(),
+            tokens,
+        })?;
+        self.kept = Some((id.to_string(), level));
+        Ok(())
+    }
+
+    fn server(&self) -> Option<&str> {
+        Some(&self.server)
     }
 
     fn reconfigure(&mut self, opts: ChatOptions) -> Result<Opened, conv::Error> {

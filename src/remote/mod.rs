@@ -9,6 +9,7 @@
 
 pub mod cli;
 pub mod client;
+pub mod keep;
 pub mod member;
 pub mod models;
 pub mod pool;
@@ -62,6 +63,7 @@ mod tests {
             temperature: None,
             idle: Duration::from_secs(2),
             memory,
+            keep: None,
         }
     }
 
@@ -77,7 +79,7 @@ mod tests {
                 let r = conn.try_clone().unwrap();
                 let server = server.clone();
                 std::thread::spawn(move || {
-                    let _ = server.serve(&format!("client {i}"), r, conn);
+                    let _ = server.serve(&format!("client {i}"), "me", r, conn);
                 });
             }
         });
@@ -93,7 +95,15 @@ mod tests {
         let mut w: Box<dyn std::io::Write + Send> = Box::new(s);
         let info = client::hello(&mut *r, &mut *w).expect("hello");
         assert_eq!(info.version, super::wire::VERSION);
-        RemoteChat::open("test".into(), r, w, model, opts(), SamplerConfig::default())
+        RemoteChat::open(
+            "test".into(),
+            info.version,
+            r,
+            w,
+            model,
+            opts(),
+            SamplerConfig::default(),
+        )
     }
 
     fn connect(addr: std::net::SocketAddr, model: &str) -> (RemoteChat, crate::conv::Opened) {
@@ -232,7 +242,89 @@ mod tests {
         }
     }
 
-    /// Two models that don't fit together: the second waits for the first
+    /// The text of the answer to `q` in `chat`
+    fn ask(chat: &mut RemoteChat, q: &str) -> String {
+        let mut text = String::new();
+        chat.turn(
+            Input::User(q),
+            &mut |ev| {
+                if let Event::Answer(t) = ev {
+                    text.push_str(t)
+                }
+            },
+            &|| false,
+        )
+        .expect("turn");
+        text
+    }
+
+    /// Sessions the server keeps: read back in a conversation of another
+    /// stream, or written from their messages when it hasn't them
+    #[test]
+    #[ignore = "needs a model"]
+    fn remote_sessions_kept() {
+        use biv::chat::{Answer, Message};
+
+        use crate::session::Level;
+
+        let spec = model();
+        let root = std::env::temp_dir().join(format!("vcode-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut o = server_options(u64::MAX);
+        o.keep = Some(super::keep::Store {
+            root: root.clone(),
+            budget: u64::MAX,
+        });
+        let server = Server::start(o, None);
+        let addr = listen(&server);
+        let id = "20261210-000000-test";
+
+        let (mut chat, _) = connect(addr, &spec);
+        chat.keep(Some(id), Level::Full);
+        ask(&mut chat, "Remember: the code word is teal. Reply with OK only.");
+        let tokens = chat.n_tokens();
+        drop(chat);
+        let dir = root.join("sessions/me").join(id);
+        assert!(dir.join("tokens.bivt").exists(), "its tokens kept");
+        assert!(crate::state::has_state(&dir), "and its state");
+
+        // read back in another conversation, if it holds those tokens
+        let (mut chat, _) = connect(addr, &spec);
+        assert!(chat.resume_kept(id, Level::Full, tokens + 1).is_err());
+        assert_eq!(chat.n_past(), chat.n_system(), "unchanged");
+        chat.resume_kept(id, Level::Full, tokens).expect("resumed");
+        assert_eq!(chat.n_tokens(), tokens);
+        let a = ask(&mut chat, "What is the code word? One word.");
+        assert!(a.to_lowercase().contains("teal"), "{a}");
+        drop(chat);
+
+        // one it hasn't: written from its messages instead
+        let (mut chat, _) = connect(addr, &spec);
+        assert!(chat.resume_kept("20261210-000000-gone", Level::Full, 99).is_err());
+        assert!(chat.resume_kept("../x", Level::Full, 99).is_err());
+        let n = chat
+            .write(&[
+                Message::User("Remember: the code word is otter. Reply with OK only.".into()),
+                Message::Answer(Answer {
+                    text: "OK".into(),
+                    ..Default::default()
+                }),
+            ])
+            .expect("written");
+        assert!(n > 0 && chat.n_tokens() == chat.n_system() + n, "{n}");
+        let a = ask(&mut chat, "What is the code word? One word.");
+        assert!(a.to_lowercase().contains("otter"), "{a}");
+
+        // at the level none, what it kept goes
+        chat.keep(Some(id), Level::None);
+        // a request after: the one before is done
+        chat.count(&["x"]);
+        assert!(!dir.exists(), "deleted");
+        drop(chat);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Two models that don't fit together: the second waits for the first    /// Two models that don't fit together: the second waits for the first
     /// to be let go, then takes its place. `VCODE_TEST_MODEL2`, a larger one
     /// by default.
     #[test]
